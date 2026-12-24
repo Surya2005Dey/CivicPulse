@@ -12,8 +12,8 @@ async function main() {
   const { auth } = await import("../src/lib/auth");
   const { connectDb } = await import("../src/lib/db");
   const { DEMO_ACCOUNTS, DEMO_PASSWORD } = await import("../src/lib/demo");
-  const { Department, Issue } = await import("../src/lib/models");
-  const { createIssue } = await import("../src/lib/service");
+  const { Area, Department, Issue } = await import("../src/lib/models");
+  const { createIssue, reassignAreas } = await import("../src/lib/service");
   const { listUsers, updateUserRole } = await import("../src/lib/users");
 
   await connectDb();
@@ -28,6 +28,21 @@ async function main() {
   for (const department of departments) {
     await Department.updateOne({ key: department.key }, { $setOnInsert: department }, { upsert: true });
   }
+
+  // Before the sample issues, so that new ones land in an area straight away.
+  const areas = [
+    { key: "main-gate", name: "Main gate", lat: 22.5726, lng: 88.3639, radiusMeters: 100 },
+    { key: "hostel", name: "Hostel and canteen", lat: 22.5739, lng: 88.3656, radiusMeters: 150 },
+    { key: "academic", name: "Academic zone", lat: 22.5718, lng: 88.3627, radiusMeters: 150 },
+  ];
+  let addedAreas = 0;
+  for (const { lat, lng, ...area } of areas) {
+    const center = { type: "Point", coordinates: [lng, lat] };
+    const result = await Area.updateOne({ key: area.key }, { $setOnInsert: { ...area, center } }, { upsert: true });
+    addedAreas += result.upsertedCount;
+  }
+  // Issues that were there before the areas need placing once.
+  if (addedAreas) await reassignAreas();
 
   const existing = new Set((await listUsers()).map((u) => u.email));
   for (const account of DEMO_ACCOUNTS) {

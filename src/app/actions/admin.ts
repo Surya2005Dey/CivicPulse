@@ -7,7 +7,8 @@ import type { ActionState } from "@/app/actions/issues";
 import { CATEGORIES, CATEGORY_LABELS, ROLES } from "@/lib/constants";
 import { connectDb } from "@/lib/db";
 import { ServiceError } from "@/lib/errors";
-import { Department, Issue } from "@/lib/models";
+import { Area, Department, Issue } from "@/lib/models";
+import { coordinate, reassignAreas } from "@/lib/service";
 import { requireUser } from "@/lib/session";
 import { getUserById, listUsers, updateUserRole } from "@/lib/users";
 
@@ -126,5 +127,78 @@ export async function updateUserRoleAction(_prev: ActionState, form: FormData): 
       }
     }
     await updateUserRole(target.id, input.role, departmentKey);
+  });
+}
+
+const areaSchema = z.object({
+  name: z.string().trim().min(2, "Name needs at least 2 characters.").max(60, "Name is too long."),
+  radiusMeters: z.coerce
+    .number<string>("Enter the radius.")
+    .int("Radius must be a whole number of metres.")
+    .min(20, "Radius must be at least 20 m.")
+    .max(50000, "Radius must be at most 50000 m."),
+});
+
+const areaKeySchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[a-z][a-z0-9_-]{1,31}$/, "Key: 2 to 32 characters, starting with a letter. Use letters, numbers, - or _.");
+
+const centerSchema = z.object({ lat: coordinate(-90, 90), lng: coordinate(-180, 180) });
+
+const readArea = (form: FormData) =>
+  parse(areaSchema, { name: form.get("name") ?? "", radiusMeters: form.get("radiusMeters") ?? "" });
+
+function readCenter(form: FormData) {
+  const { lat, lng } = parse(centerSchema, { lat: form.get("lat") ?? "", lng: form.get("lng") ?? "" });
+  return { type: "Point" as const, coordinates: [lng, lat] };
+}
+
+async function findArea(form: FormData) {
+  const id = String(form.get("areaId") ?? "");
+  await connectDb();
+  const area = mongoose.isValidObjectId(id) ? await Area.findById(id).lean() : null;
+  if (!area) throw new ServiceError("Area not found.");
+  return area;
+}
+
+export async function createAreaAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  await requireUser(["admin"]);
+  return run(async () => {
+    const key = parse(areaKeySchema, form.get("key") ?? "");
+    const input = { ...readArea(form), key, center: readCenter(form) };
+    await connectDb();
+    if (await Area.exists({ key })) throw new ServiceError("Another area already uses this key.");
+    await Area.create(input);
+  });
+}
+
+/** The key never changes, because issues point at it. */
+export async function updateAreaAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  await requireUser(["admin"]);
+  return run(async () => {
+    const input = readArea(form);
+    // An untouched map sends neither value, which keeps the current centre.
+    const center = form.get("lat") || form.get("lng") ? readCenter(form) : undefined;
+    const area = await findArea(form);
+    await Area.updateOne({ _id: area._id }, { $set: center ? { ...input, center } : input });
+  });
+}
+
+export async function deleteAreaAction(_prev: ActionState, form: FormData): Promise<ActionState> {
+  await requireUser(["admin"]);
+  return run(async () => {
+    const area = await findArea(form);
+    await Area.deleteOne({ _id: area._id });
+    // Only this area's issues: they move to an overlapping area, or to none.
+    await reassignAreas({ areaKey: area.key });
+  });
+}
+
+export async function reassignAreasAction(): Promise<ActionState> {
+  await requireUser(["admin"]);
+  return run(async () => {
+    await reassignAreas();
   });
 }

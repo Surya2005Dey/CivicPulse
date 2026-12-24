@@ -19,15 +19,16 @@ import {
 import { connectDb } from "./db";
 import { ServiceError } from "./errors";
 import { distanceMeters } from "./geo";
+import { withinLimit } from "./limits";
 import { Comment, Department, Issue, Media, Report } from "./models";
 import { notify } from "./notify";
-import { toSummary, type IssueSummary } from "./queries";
+import { listAreas, toSummary, type AreaSummary, type IssueSummary } from "./queries";
 import { getUserById, listUsers, officersFor, type AppUser } from "./users";
 import { RULES, canTransition, decideVotes, dueDate, type Action } from "./workflow";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
-const coordinate = (min: number, max: number) =>
+export const coordinate = (min: number, max: number) =>
   z.string().trim().min(1, "Set the location first.").pipe(z.coerce.number<string>().min(min).max(max));
 
 export const reportSchema = z.object({
@@ -60,6 +61,32 @@ async function departmentFor(category: Category) {
   return { key: department?.key as string | undefined, slaHours: (department?.slaHours as number) ?? DEFAULT_SLA_HOURS };
 }
 
+/** The area whose circle contains the point; the nearest centre if several do. */
+export function pickArea(areas: AreaSummary[], at: { lat: number; lng: number }): string | undefined {
+  let best: { key: string; distance: number } | undefined;
+  for (const area of areas) {
+    const distance = distanceMeters(area, at);
+    if (distance <= area.radiusMeters && (!best || distance < best.distance)) best = { key: area.key, distance };
+  }
+  return best?.key;
+}
+
+/** Recomputes the area of existing issues from the areas as they are now. Returns how many changed. */
+export async function reassignAreas(filter: { areaKey?: string } = {}) {
+  const areas = await listAreas();
+  const issues: any[] = await Issue.find(filter).select("location areaKey").lean();
+  const changes = issues.flatMap((issue) => {
+    const [lng, lat] = issue.location.coordinates;
+    const areaKey = pickArea(areas, { lat, lng });
+    if ((issue.areaKey ?? undefined) === areaKey) return [];
+    const update = areaKey ? { $set: { areaKey } } : { $unset: { areaKey: 1 as const } };
+    // timestamps off: moving a boundary is not activity on the issue.
+    return [{ updateOne: { filter: { _id: issue._id }, update, timestamps: false } }];
+  });
+  if (changes.length) await Issue.bulkWrite(changes);
+  return changes.length;
+}
+
 async function requireOwnMedia(mediaId: string, ownerId: string) {
   const ok = mongoose.isValidObjectId(mediaId) && (await Media.exists({ _id: mediaId, ownerId }));
   if (!ok) throw new ServiceError("Upload the photo again.");
@@ -78,11 +105,14 @@ export async function findSimilar(lat: number, lng: number, category: Category):
   return docs.map(toSummary);
 }
 
+const TOO_MANY_REPORTS = "You have filed many reports in the last hour. Please try again later.";
+const anHourAgo = () => new Date(Date.now() - 3600_000);
+const reportsThisHour = (userId: string) => Issue.countDocuments({ reporterId: userId, createdAt: { $gte: anHourAgo() } });
+
 // The assert* checks also run before a file is stored, so refused requests leave nothing behind.
 export async function assertCanReport(user: AppUser) {
   await connectDb();
-  const recent = await Issue.countDocuments({ reporterId: user.id, createdAt: { $gte: new Date(Date.now() - 3600_000) } });
-  if (recent >= MAX_REPORTS_PER_HOUR) throw new ServiceError("You have filed many reports in the last hour. Please try again later.");
+  if ((await reportsThisHour(user.id)) >= MAX_REPORTS_PER_HOUR) throw new ServiceError(TOO_MANY_REPORTS);
 }
 
 export async function assertCanSupport(user: AppUser, issueId: string) {
@@ -105,9 +135,13 @@ export async function discardMedia(mediaId: string, ownerId: string) {
   await Media.deleteOne({ _id: mediaId, ownerId });
 }
 
-export async function createIssue(user: AppUser, input: ReportInput, mediaId?: string): Promise<string> {
-  await connectDb();
-  await assertCanReport(user);
+export function createIssue(user: AppUser, input: ReportInput, mediaId?: string): Promise<string> {
+  return withinLimit(`report:${user.id}`, MAX_REPORTS_PER_HOUR, () => reportsThisHour(user.id), TOO_MANY_REPORTS, () =>
+    saveIssue(user, input, mediaId),
+  );
+}
+
+async function saveIssue(user: AppUser, input: ReportInput, mediaId?: string): Promise<string> {
   if (mediaId) await requireOwnMedia(mediaId, user.id);
   const location = point(input.lat, input.lng);
   const department = await departmentFor(input.category);
@@ -128,6 +162,7 @@ export async function createIssue(user: AppUser, input: ReportInput, mediaId?: s
     location,
     address: input.address,
     departmentKey: department.key,
+    areaKey: pickArea(await listAreas(), input),
     reporterId: user.id,
     supporterIds: [user.id],
     mediaId,
@@ -351,11 +386,16 @@ export async function addComment(user: AppUser, issueId: string, body: string) {
   const text = body.trim();
   if (!text) throw new ServiceError("Write a comment first.");
   const issue = await loadIssue(issueId);
-  const recent = await Comment.countDocuments({ authorId: user.id, createdAt: { $gte: new Date(Date.now() - 3600_000) } });
-  if (recent >= MAX_COMMENTS_PER_HOUR) throw new ServiceError("Too many comments in the last hour. Please try again later.");
+  assertDepartment(user, issue);
   // Citizens stay anonymous to each other.
   const authorName = user.role !== "citizen" ? user.name : issue.reporterId === user.id ? "Reporter" : "Citizen";
-  await Comment.create({ issueId, authorId: user.id, authorName, authorRole: user.role, body: text.slice(0, 1000) });
+  await withinLimit(
+    `comment:${user.id}`,
+    MAX_COMMENTS_PER_HOUR,
+    () => Comment.countDocuments({ authorId: user.id, createdAt: { $gte: anHourAgo() } }),
+    "Too many comments in the last hour. Please try again later.",
+    () => Comment.create({ issueId, authorId: user.id, authorName, authorRole: user.role, body: text.slice(0, 1000) }),
+  );
   const interested = [issue.reporterId, issue.assigneeId].filter((id) => id !== user.id);
   await notify(interested, issueId, `New comment on: ${issue.title}`);
 }

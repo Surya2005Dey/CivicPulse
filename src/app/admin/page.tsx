@@ -48,6 +48,7 @@ export default async function AdminPage() {
       <div className="flex flex-wrap gap-2">
         <Link href="/admin/analytics" className="btn">View analytics</Link>
         <Link href="/admin/departments" className="btn-secondary">Manage departments</Link>
+        <Link href="/admin/areas" className="btn-secondary">Manage areas</Link>
         <Link href="/admin/users" className="btn-secondary">Manage users</Link>
         <Link href="/scorecard" className="btn-secondary">Public scorecard</Link>
       </div>

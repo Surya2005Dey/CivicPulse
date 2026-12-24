@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { formatDuration, formatRate, getAnalytics } from "@/lib/analytics";
+import { formatDuration, formatRate, getAnalytics, type Metrics } from "@/lib/analytics";
 import { CATEGORY_LABELS, STATUS_LABELS } from "@/lib/constants";
 import { connectDb } from "@/lib/db";
 import { Department } from "@/lib/models";
@@ -8,6 +8,54 @@ import { requireUser } from "@/lib/session";
 import { BarChart, Stat } from "./charts";
 
 export const metadata: Metadata = { title: "Analytics · CivicPulse" };
+
+function PerformanceTable({
+  title,
+  column,
+  rows,
+  empty,
+}: {
+  title: string;
+  column: string;
+  rows: (Metrics & { name: string; key?: string })[];
+  empty: string;
+}) {
+  return (
+    <section className="card overflow-x-auto">
+      <h2 className="section-title mb-2">{title}</h2>
+      {rows.length === 0 ? (
+        <p className="muted">{empty}</p>
+      ) : (
+        <table className="table">
+          <thead>
+            <tr>
+              <th scope="col">{column}</th>
+              <th scope="col">Open</th>
+              <th scope="col">Overdue</th>
+              <th scope="col">Confirmed</th>
+              <th scope="col">Unconfirmed</th>
+              <th scope="col">Reopen rate</th>
+              <th scope="col">Median time</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.key ?? ""}>
+                <th scope="row">{row.name}</th>
+                <td>{row.open}</td>
+                <td>{row.overdue}</td>
+                <td>{row.confirmed}</td>
+                <td>{row.unconfirmed}</td>
+                <td>{formatRate(row.reopenRate)}</td>
+                <td>{formatDuration(row.medianHours)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+}
 
 export default async function AnalyticsPage({
   searchParams,
@@ -73,39 +121,8 @@ export default async function AnalyticsPage({
         ]}
       />
 
-      <section className="card overflow-x-auto">
-        <h2 className="section-title mb-2">Department performance</h2>
-        {data.departments.length === 0 ? (
-          <p className="muted">No departments yet.</p>
-        ) : (
-          <table className="table">
-            <thead>
-              <tr>
-                <th scope="col">Department</th>
-                <th scope="col">Open</th>
-                <th scope="col">Overdue</th>
-                <th scope="col">Confirmed</th>
-                <th scope="col">Unconfirmed</th>
-                <th scope="col">Reopen rate</th>
-                <th scope="col">Median time</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.departments.map((d) => (
-                <tr key={d.key ?? d.name}>
-                  <th scope="row">{d.name}</th>
-                  <td>{d.open}</td>
-                  <td>{d.overdue}</td>
-                  <td>{d.confirmed}</td>
-                  <td>{d.unconfirmed}</td>
-                  <td>{formatRate(d.reopenRate)}</td>
-                  <td>{formatDuration(d.medianHours)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </section>
+      <PerformanceTable title="Department performance" column="Department" rows={data.departments} empty="No departments yet." />
+      <PerformanceTable title="Area performance" column="Area" rows={data.areas} empty="No areas yet." />
 
       <BarChart
         title="Issues by category"
@@ -160,7 +177,7 @@ export default async function AnalyticsPage({
                 </Link>
                 <span className="muted block">
                   {CATEGORY_LABELS[r.category]} · {STATUS_LABELS[r.status]} · {r.address ?? "No address"} ·{" "}
-                  {r.createdAt.slice(0, 10)} ·{" "}
+                  {new Date(r.createdAt).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" })} ·{" "}
                   <Link href={`/issues/${r.previousIssueId}`} className="underline">earlier issue</Link>
                 </span>
               </li>

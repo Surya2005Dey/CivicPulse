@@ -15,8 +15,10 @@ const NAV: Record<Role, [string, string][]> = {
   citizen: [["/citizen", "My issues"], ["/citizen/report", "Report"], ["/citizen/map", "Map"]],
   officer: [["/officer", "Queue"], ["/officer/map", "Map"], ["/admin/analytics", "Analytics"]],
   worker: [["/worker", "My tasks"]],
-  admin: [["/admin", "Overview"], ["/officer", "Queue"], ["/officer/map", "Map"], ["/admin/analytics", "Analytics"], ["/admin/departments", "Departments"], ["/admin/users", "Users"]],
+  admin: [["/admin", "Overview"], ["/officer", "Queue"], ["/officer/map", "Map"], ["/admin/analytics", "Analytics"], ["/admin/departments", "Departments"], ["/admin/areas", "Areas"], ["/admin/users", "Users"]],
 };
+
+const VISITOR_NAV: [string, string][] = [["/citizen/report", "Report a problem"]];
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const user = await getSessionUser();
@@ -26,7 +28,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         <header className="border-b border-slate-200 bg-white">
           <nav className="mx-auto flex max-w-5xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 text-sm">
             <Link href="/" className="text-base font-semibold text-indigo-700">CivicPulse</Link>
-            {(user ? NAV[user.role] : []).map(([href, label]) => (
+            {(user ? NAV[user.role] : VISITOR_NAV).map(([href, label]) => (
               <Link key={href} href={href} className="text-slate-600 hover:text-slate-900">{label}</Link>
             ))}
             <Link href="/scorecard" className="text-slate-600 hover:text-slate-900">Scorecard</Link>

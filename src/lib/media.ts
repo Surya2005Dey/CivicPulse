@@ -3,6 +3,7 @@ import { MAX_IMAGE_BYTES, MAX_UPLOADS_PER_DAY, MAX_VIDEO_BYTES } from "./constan
 import { connectDb } from "./db";
 import { Media } from "./models";
 import { ServiceError } from "./errors";
+import { withinLimit } from "./limits";
 
 /** Looks at the first bytes, because the browser-supplied type can be faked. */
 export function detectType(bytes: Buffer): string | null {
@@ -105,8 +106,6 @@ export async function saveMedia(file: File, ownerId: string): Promise<string> {
   if (file.size === 0) throw new ServiceError("Choose a photo or video first.");
   if (file.size > MAX_VIDEO_BYTES) throw new ServiceError("The file is too large (4 MB at most).");
   await connectDb();
-  const today = await Media.countDocuments({ ownerId, createdAt: { $gte: new Date(Date.now() - 86400_000) } });
-  if (today >= MAX_UPLOADS_PER_DAY) throw new ServiceError("You have reached today's upload limit.");
   let bytes: Buffer = Buffer.from(await file.arrayBuffer());
   const contentType = detectType(bytes);
   if (!contentType) throw new ServiceError("Only JPG, PNG, WebP, MP4 and WebM files are allowed.");
@@ -119,8 +118,16 @@ export async function saveMedia(file: File, ownerId: string): Promise<string> {
   }
   if (contentType === "image/jpeg") bytes = stripJpegMetadata(bytes);
   if (contentType === "video/mp4") bytes = stripMp4Metadata(bytes);
-  const config = cloudinaryConfig();
-  const stored = config ? { url: await uploadToCloudinary(config, bytes, contentType) } : { data: bytes };
-  const doc = await Media.create({ ownerId, contentType, size: bytes.length, ...stored });
-  return String(doc._id);
+  return withinLimit(
+    `upload:${ownerId}`,
+    MAX_UPLOADS_PER_DAY,
+    () => Media.countDocuments({ ownerId, createdAt: { $gte: new Date(Date.now() - 86400_000) } }),
+    "You have reached today's upload limit.",
+    async () => {
+      const config = cloudinaryConfig();
+      const stored = config ? { url: await uploadToCloudinary(config, bytes, contentType) } : { data: bytes };
+      const doc = await Media.create({ ownerId, contentType, size: bytes.length, ...stored });
+      return String(doc._id);
+    },
+  );
 }

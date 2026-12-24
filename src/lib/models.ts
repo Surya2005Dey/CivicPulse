@@ -44,6 +44,7 @@ const issueSchema = new Schema(
     location: { type: pointSchema, required: true },
     address: { type: String, maxlength: 200 },
     departmentKey: String,
+    areaKey: String, // the ward or zone containing the location, if any
     reporterId: { type: String, required: true },
     supporterIds: { type: [String], default: [] }, // includes the reporter
     mediaId: String, // "before" photo or video from the first report
@@ -125,6 +126,17 @@ const departmentSchema = new Schema(
   { timestamps: true },
 );
 
+// A ward or campus zone: a circle on the map.
+const areaSchema = new Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    name: { type: String, required: true },
+    center: { type: pointSchema, required: true },
+    radiusMeters: { type: Number, required: true },
+  },
+  { timestamps: true },
+);
+
 function model<S extends Schema>(name: string, schema: S) {
   return (mongoose.models[name] as Model<InferSchemaType<S>>) ?? mongoose.model(name, schema);
 }
@@ -135,3 +147,4 @@ export const Media = model("Media", mediaSchema);
 export const Comment = model("Comment", commentSchema);
 export const Notification = model("Notification", notificationSchema);
 export const Department = model("Department", departmentSchema);
+export const Area = model("Area", areaSchema);

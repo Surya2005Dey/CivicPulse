@@ -54,7 +54,7 @@ export async function reportIssueAction(_prev: ActionState, form: FormData): Pro
 /** Used by the report form before submitting. */
 export async function findSimilarAction(lat: number, lng: number, category: string) {
   await requireUser(["citizen"]);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || !CATEGORIES.includes(category as Category)) return [];
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || !CATEGORIES.includes(category as Category)) return [];
   return service.findSimilar(lat, lng, category as Category);
 }
 

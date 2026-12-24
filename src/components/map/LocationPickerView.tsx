@@ -18,7 +18,7 @@ function Events({ focus, onPick }: { focus: LatLng | null; onPick: (position: La
   const map = useMap();
   useMapEvents({ click: (event) => onPick(event.latlng.wrap()) });
   useEffect(() => {
-    if (focus) map.setView(focus, 17);
+    if (focus) map.setView(focus, 17, { animate: false });
   }, [map, focus]);
   return null;
 }

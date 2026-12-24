@@ -32,17 +32,17 @@ npm run seed
 npm run dev
 ```
 
-Open http://localhost:3100. The login page has one-click demo accounts for each role. Their shared password is in `src/lib/demo.ts`.
+Open http://localhost:3100. If another program already uses that port, change the number in the `dev` script in `package.json` and `BETTER_AUTH_URL` in `.env.local`. The login page has one-click demo accounts for each role. Their shared password is in `src/lib/demo.ts`.
 
 ## What each role does
 
 | Role | Can do |
 |---|---|
-| Citizen | Report with photo or video and GPS, support an existing issue, confirm or reject a fix |
+| Citizen | Report with photo or video and automatic GPS (sign in only when sending), support an existing issue, confirm or reject a fix |
 | Department officer | Verify, reject, merge duplicates, assign and reassign |
 | Field worker | Start work, upload the "after" photo |
-| Super admin | Everything an officer can, plus departments, time limits, user roles |
-| Anyone | See the public scorecard |
+| Super admin | Everything an officer can, plus departments, time limits, areas, user roles |
+| Anyone | See the public scorecard by department and by area, and fill in a report before signing in |
 
 ## How it works
 
@@ -55,6 +55,7 @@ Submitted -> Verified -> Assigned -> In progress -> Fixed (claimed) -> Confirmed
 - **Proof of Fix.** The original reporter's answer decides. If they do not answer in 72 hours, supporters are counted: two are needed to confirm. With no decision it becomes "Closed, unconfirmed", which is never counted as fixed.
 - **Only people affected before the fix can vote**, so joining afterwards to sway the result does not work.
 - **Duplicates.** Open issues of the same category within 50 m are suggested before a new one is filed.
+- **Areas.** The admin draws areas (wards, campus zones) as a centre and radius. Each new issue joins the area it falls in.
 - **Deadlines.** Each department sets hours to fix, adjusted by priority. Overdue issues escalate. A failed fix does not reset the deadline.
 - **Repeat problems.** The same kind of issue at the same spot within 90 days of a fix is flagged.
 
@@ -69,9 +70,21 @@ Submitted -> Verified -> Assigned -> In progress -> Fixed (claimed) -> Confirmed
 | `src/app/{citizen,officer,worker,admin}/` | Screens for each role |
 | `tests/` | Rules, service (against a real local MongoDB), analytics, file handling |
 
+## Tests
+
+Rules, services and permissions, against a local MongoDB (in throwaway databases):
+
 ```powershell
 npm test
 ```
+
+Every role's screens in a real browser (Microsoft Edge; set `E2E_CHANNEL=chrome` to use Chrome). This builds the app, serves it on port 3200 with its own database, `civicpulse_e2e`, and takes about five minutes:
+
+```powershell
+npm run e2e
+```
+
+`.github/workflows/ci.yml` runs lint, type-check, `npm test` and the build on each push. It does not run the browser tests.
 
 ## Put it online (Vercel and MongoDB Atlas)
 
@@ -79,7 +92,7 @@ npm test
 2. Push this folder to GitHub and import it in Vercel.
 3. In Vercel, add `MONGODB_URI`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` (your site's address) and `CRON_SECRET`.
 4. Deploy. Then create your own account on the site, and in Atlas change that user's `role` to `admin` in the `user` collection.
-5. Sign in as admin and create your departments. Other people sign up, and you give them roles.
+5. Sign in as admin and create your departments and areas. Other people sign up, and you give them roles.
 
 **Do not set `NEXT_PUBLIC_DEMO_LOGINS=true` or run the seed on a public site.** Anyone could then sign in as admin.
 

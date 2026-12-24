@@ -2,6 +2,7 @@
 
 body {
   @apply bg-slate-50 text-slate-900 antialiased;
+  overflow-wrap: anywhere; /* long links and words must not widen the page on a phone */
 }
 
 @layer components {

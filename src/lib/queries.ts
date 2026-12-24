@@ -2,7 +2,7 @@
 import mongoose from "mongoose";
 import { OPEN_STATUSES, type Category, type Priority, type Status } from "./constants";
 import { connectDb } from "./db";
-import { Issue, Media, Report } from "./models";
+import { Area, Issue, Media, Report } from "./models";
 import { priorityScore } from "./workflow";
 
 export type IssueSummary = {
@@ -130,6 +130,21 @@ export async function getIssue(id: string): Promise<IssueDetail | null> {
       at: iso(h.at)!,
     })),
   };
+}
+
+export type AreaSummary = { id: string; key: string; name: string; lat: number; lng: number; radiusMeters: number };
+
+export async function listAreas(): Promise<AreaSummary[]> {
+  await connectDb();
+  const docs: any[] = await Area.find().sort({ name: 1 }).lean();
+  return docs.map((d) => ({
+    id: String(d._id),
+    key: d.key,
+    name: d.name,
+    lat: d.center.coordinates[1],
+    lng: d.center.coordinates[0],
+    radiusMeters: d.radiusMeters,
+  }));
 }
 
 export async function videoIds(ids: (string | undefined)[]): Promise<Set<string>> {

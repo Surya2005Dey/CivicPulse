@@ -20,7 +20,8 @@ async function userCollection() {
 function toUser(doc: mongoose.mongo.Document): AppUser {
   return {
     id: String(doc._id),
-    name: doc.name,
+    // Never trust the stored shape: a non-text name would break any page that prints it.
+    name: typeof doc.name === "string" ? doc.name : "Unknown",
     email: doc.email,
     role: doc.role ?? "citizen",
     departmentKey: doc.departmentKey || undefined,

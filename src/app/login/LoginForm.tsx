@@ -39,7 +39,7 @@ export function LoginForm({ demoAccounts, demoPassword }: { demoAccounts: Demo[]
   return (
     <div className="mx-auto max-w-sm space-y-4">
       <h1 className="page-title">{mode === "signIn" ? "Sign in" : "Create a citizen account"}</h1>
-      <form onSubmit={submit} className="card space-y-3">
+      <form method="post" onSubmit={submit} className="card space-y-3">
         {mode === "signUp" && (
           <label className="block">
             <span className="label">Name</span>

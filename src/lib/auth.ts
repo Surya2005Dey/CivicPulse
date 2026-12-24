@@ -1,8 +1,18 @@
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { nextCookies } from "better-auth/next-js";
+import { MAX_NAME_LENGTH } from "./constants";
 import { getAuthDb } from "./db";
 import { emailConfigured, sendEmail } from "./email";
+
+function cleanName(value: unknown) {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name || name.length > MAX_NAME_LENGTH) {
+    throw new APIError("BAD_REQUEST", { message: `Enter a name of 1 to ${MAX_NAME_LENGTH} characters.` });
+  }
+  return name;
+}
 
 export const auth = betterAuth({
   database: mongodbAdapter(getAuthDb()),
@@ -17,6 +27,15 @@ export const auth = betterAuth({
       },
     },
   }),
+  // Sign-up and update-user accept any JSON, so the name is checked before it is stored.
+  databaseHooks: {
+    user: {
+      create: { before: async (user) => ({ data: { ...user, name: cleanName(user.name) } }) },
+      update: {
+        before: async (user) => (user.name === undefined ? undefined : { data: { ...user, name: cleanName(user.name) } }),
+      },
+    },
+  },
   user: {
     additionalFields: {
       // input: false means nobody can choose their own role while signing up.

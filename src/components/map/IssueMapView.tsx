@@ -12,8 +12,8 @@ function FitToPoints({ points }: { points: string }) {
   const map = useMap();
   useEffect(() => {
     const list = JSON.parse(points) as [number, number][];
-    if (list.length === 1) map.setView(list[0], 16);
-    else if (list.length > 1) map.fitBounds(list, { padding: [30, 30], maxZoom: 16 });
+    if (list.length === 1) map.setView(list[0], 16, { animate: false });
+    else if (list.length > 1) map.fitBounds(list, { padding: [30, 30], maxZoom: 16, animate: false });
   }, [map, points]);
   return null;
 }
