@@ -1,4 +1,6 @@
-import { testDb } from "./db";
+import { eq } from "drizzle-orm";
+import { issues, user } from "../src/lib/schema";
+import { areaDoc, testDb } from "./db";
 import { expect, spot, test, unique, type Who } from "./fixtures";
 import { driveToFixed, fileReport, fillReport, noHorizontalOverflow, PASSWORD, pressAuth, reportButton, visit } from "./helpers";
 
@@ -30,9 +32,9 @@ const PAGES: [Who | null, string[]][] = [
 for (const [who, urls] of PAGES) {
   test(`no sideways scrolling on a phone: ${who ?? "visitor"}`, async ({ actor }) => {
     const page = await actor(who, phone);
-    const area = await testDb().collection("areas").findOne({ key: "main-gate" });
+    const area = await areaDoc("main-gate");
     for (const name of urls) {
-      const url = name === "ISSUE" ? `/issues/${issue}` : name === "EDIT_AREA" ? `/admin/areas?edit=${area!._id}` : name;
+      const url = name === "ISSUE" ? `/issues/${issue}` : name === "EDIT_AREA" ? `/admin/areas?edit=${area.id}` : name;
       await visit(page, url);
       await expect(page.getByRole("heading").first()).toBeVisible();
       await expect(page.getByText("Loading map…")).toHaveCount(0);
@@ -61,7 +63,7 @@ test("no sideways scrolling in the sign-in panel and duplicate list on a phone",
 });
 
 // Each of these deletes what it made, so the long text does not reach the other pages' checks.
-const hide = (title: string) => testDb().collection("issues").deleteOne({ title });
+const hide = (title: string) => testDb().delete(issues).where(eq(issues.title, title));
 
 test("a long link in a description does not widen the page on a phone", async ({ actor }) => {
   const at = spot();
@@ -106,6 +108,6 @@ test("a long email address does not widen the users page on a phone", async ({ a
   try {
     await noHorizontalOverflow(admin);
   } finally {
-    await testDb().collection("user").deleteOne({ email });
+    await testDb().delete(user).where(eq(user.email, email));
   }
 });

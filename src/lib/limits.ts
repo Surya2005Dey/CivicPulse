@@ -1,13 +1,11 @@
-import mongoose, { Schema } from "mongoose";
-import { connectDb } from "./db";
+import { and, eq, lt, sql } from "drizzle-orm";
+import { db } from "./db";
 import { ServiceError } from "./errors";
-
-// Counts work that has started but is not saved yet, so requests sent together cannot all slip under a limit.
-const slotSchema = new Schema({ _id: String, pending: { type: Number, default: 0 }, at: Date });
-const Slot = (mongoose.models.Slot as mongoose.Model<{ _id: string; pending: number; at: Date }>) ?? mongoose.model("Slot", slotSchema);
+import { limitSlots } from "./schema";
 
 const STALE_MS = 60_000; // a slot left behind by a crashed server is forgotten after this
 
+/** Counts work that has started but is not saved yet, so requests sent together cannot all slip under a limit. */
 export async function withinLimit<T>(
   key: string,
   max: number,
@@ -15,17 +13,19 @@ export async function withinLimit<T>(
   message: string,
   work: () => Promise<T>,
 ): Promise<T> {
-  await connectDb();
-  await Slot.updateOne({ _id: key, at: { $lt: new Date(Date.now() - STALE_MS) } }, { $set: { pending: 0 } });
-  const slot = await Slot.findOneAndUpdate(
-    { _id: key },
-    { $inc: { pending: 1 }, $set: { at: new Date() } },
-    { upsert: true, returnDocument: "after" },
-  ).lean();
+  await db
+    .update(limitSlots)
+    .set({ pending: 0 })
+    .where(and(eq(limitSlots.key, key), lt(limitSlots.at, new Date(Date.now() - STALE_MS))));
+  const [slot] = await db
+    .insert(limitSlots)
+    .values({ key, pending: 1, at: new Date() })
+    .onConflictDoUpdate({ target: limitSlots.key, set: { pending: sql`${limitSlots.pending} + 1`, at: new Date() } })
+    .returning();
   try {
-    if ((await countSaved()) + slot!.pending > max) throw new ServiceError(message);
+    if ((await countSaved()) + slot.pending > max) throw new ServiceError(message);
     return await work();
   } finally {
-    await Slot.updateOne({ _id: key }, { $inc: { pending: -1 } });
+    await db.update(limitSlots).set({ pending: sql`${limitSlots.pending} - 1` }).where(eq(limitSlots.key, key));
   }
 }

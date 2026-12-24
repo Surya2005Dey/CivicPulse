@@ -1,5 +1,5 @@
 import { type Page } from "@playwright/test";
-import { objectId, testDb } from "./db";
+import { updateIssue } from "./db";
 import { ACCOUNTS, expect, spot, test, unique } from "./fixtures";
 import {
   alertIn, assignIssue, asset, chooseWorker, expectStatus, fileReport, fillReport, ISSUE_URL, reportButton,
@@ -127,7 +127,7 @@ test("queue filters narrow the list and reset", async ({ actor }) => {
   const leak = unique("Filter leak");
   const lampId = await fileReport(citizen, at, { title: lamp, category: "streetlight", priority: "low" });
   const leakId = await fileReport(citizen, spot(), { title: leak, category: "water_leak", priority: "urgent" });
-  await testDb().collection("issues").updateOne({ _id: objectId(leakId) }, { $set: { dueAt: new Date(Date.now() - 3600_000) } });
+  await updateIssue(leakId, { dueAt: new Date(Date.now() - 3600_000) });
   const officer = await actor("officer");
   await verifyIssue(officer, lampId);
 

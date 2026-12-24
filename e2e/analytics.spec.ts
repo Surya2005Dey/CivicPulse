@@ -1,4 +1,7 @@
 import { type Page } from "@playwright/test";
+import { and, eq, inArray } from "drizzle-orm";
+import type { Status } from "../src/lib/constants";
+import { issues } from "../src/lib/schema";
 import { testDb } from "./db";
 import { ACCOUNTS, expect, spot, test, unique } from "./fixtures";
 import { fileReport, visit } from "./helpers";
@@ -6,10 +9,10 @@ import { fileReport, visit } from "./helpers";
 const stat = (page: Page, label: string) =>
   page.locator("dl > div").filter({ has: page.locator("dt", { hasText: new RegExp(`^${label}$`) }) }).locator("dd").first();
 
-const countIssues = (statuses: string[], extra: Record<string, unknown> = {}) =>
-  testDb().collection("issues").countDocuments({ status: { $in: statuses }, ...extra });
+const countIssues = (statuses: Status[], departmentKey?: string) =>
+  testDb().$count(issues, and(inArray(issues.status, statuses), departmentKey ? eq(issues.departmentKey, departmentKey) : undefined));
 
-const PENDING = ["submitted", "verified", "assigned", "in_progress", "reopened", "fixed"];
+const PENDING: Status[] = ["submitted", "verified", "assigned", "in_progress", "reopened", "fixed"];
 
 test("analytics figures match the data and filter by department", async ({ actor }) => {
   const at = spot();
@@ -32,7 +35,7 @@ test("analytics figures match the data and filter by department", async ({ actor
   await nav.getByRole("link", { name: "Roads" }).click();
   await expect(page.getByText("Roads. Rejected and merged reports are not counted.")).toBeVisible();
   await expect(nav.getByRole("link", { name: "Roads" })).toHaveAttribute("aria-current", "page");
-  await expect(stat(page, "Pending")).toHaveText(String(await countIssues(PENDING, { departmentKey: "roads" })));
+  await expect(stat(page, "Pending")).toHaveText(String(await countIssues(PENDING, "roads")));
 
   const officer = await actor("officer");
   await visit(officer, "/admin/analytics");
@@ -55,10 +58,10 @@ test("the public scorecard shows numbers but no titles, places or people", async
   await expect(page.getByRole("main").locator("p", { hasText: "Across all departments" })).toContainText(`${open} are still open`);
 
   const source = `${await response!.text()}\n${await page.content()}`;
-  const issues = await testDb().collection("issues").find().toArray();
+  const all = await testDb().select().from(issues);
   const secrets = [
     title, address, "Secret description", id,
-    ...issues.flatMap((i) => [i.title, i.address, i.assigneeName, i.reporterId]),
+    ...all.flatMap((i) => [i.title, i.address, i.assigneeName, i.reporterId]),
     ...Object.values(ACCOUNTS).filter((a) => a.name !== "Admin").flatMap((a) => [a.name, a.email]),
   ].filter((s): s is string => typeof s === "string" && s.length > 3);
   expect(secrets.filter((secret) => source.includes(secret))).toEqual([]);

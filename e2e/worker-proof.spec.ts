@@ -1,5 +1,5 @@
 import { type Page } from "@playwright/test";
-import { objectId, testDb } from "./db";
+import { updateIssue } from "./db";
 import { expect, north, spot, test, unique, type ActorOptions, type LatLng, type Who } from "./fixtures";
 import {
   assignIssue, driveToFixed, expectStatus, fileReport, hydrated, markFixed, section, signUp, startWork,
@@ -23,7 +23,7 @@ async function sweep(page: Page) {
 }
 
 const answerTimeIsOver = (id: string) =>
-  testDb().collection("issues").updateOne({ _id: objectId(id) }, { $set: { fixedAt: new Date(Date.now() - 73 * 3600_000) } });
+  updateIssue(id, { fixedAt: new Date(Date.now() - 73 * 3600_000) });
 
 test("a worker starts the task and marks it fixed with a photo and location", async ({ actor }) => {
   const at = spot();
@@ -195,7 +195,7 @@ async function confirmedFix(actor: Actor) {
 test("an overdue issue is flagged and escalated once by the scheduled job", async ({ actor }) => {
   const at = spot();
   const { citizen, officer, id, title } = await reported(actor, at);
-  await testDb().collection("issues").updateOne({ _id: objectId(id) }, { $set: { dueAt: new Date(Date.now() - 3600_000) } });
+  await updateIssue(id, { dueAt: new Date(Date.now() - 3600_000) });
   await sweep(citizen);
   await sweep(citizen);
   await visit(citizen, `/issues/${id}`);
@@ -225,7 +225,7 @@ test("the repeat list shows the same calendar day as the rest of the app", async
   const evening = new Date();
   evening.setUTCDate(evening.getUTCDate() - 1);
   evening.setUTCHours(20, 0, 0, 0);
-  await testDb().collection("issues").updateOne({ _id: objectId(newId) }, { $set: { createdAt: evening } });
+  await updateIssue(newId, { createdAt: evening });
   const indiaDay = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(evening);
   const admin = await actor("admin");
   await visit(admin, "/admin/analytics");

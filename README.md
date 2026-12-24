@@ -4,7 +4,7 @@
 
 ## Run it on your computer
 
-You need Node.js 24 and MongoDB running locally.
+You need Node.js 24 and a Postgres database. This project uses [Neon](https://neon.com).
 
 ```powershell
 npm install
@@ -16,17 +16,27 @@ Create your settings file (skip this if `.env.local` already exists):
 Copy-Item .env.example .env.local
 ```
 
+Put your database addresses in `DATABASE_URL` (Neon's pooled connection) and `DATABASE_URL_UNPOOLED` (the direct one). Both are behind the **Connect** button in the Neon console.
+
 Put a long random value in `BETTER_AUTH_SECRET` and `CRON_SECRET`. This prints one:
 
 ```powershell
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-Create the demo accounts and sample issues, then start the app:
+Create the tables:
 
 ```powershell
-npm run seed
+npm run db:migrate
 ```
+
+Create the demo accounts and sample issues. `--allow-remote` is needed because the database is not on your computer, so never run this on the database of a public site:
+
+```powershell
+npx tsx scripts/seed.ts --allow-remote
+```
+
+Then start the app:
 
 ```powershell
 npm run dev
@@ -59,26 +69,40 @@ Submitted -> Verified -> Assigned -> In progress -> Fixed (claimed) -> Confirmed
 - **Deadlines.** Each department sets hours to fix, adjusted by priority. Overdue issues escalate. A failed fix does not reset the deadline.
 - **Repeat problems.** The same kind of issue at the same spot within 90 days of a fix is flagged.
 
+## Database
+
+| Table | Holds |
+|---|---|
+| `user`, `session`, `account`, `verification` | Sign-in (Better Auth). `user.role` decides what someone may do |
+| `issues` | One row per physical problem |
+| `issue_supporters`, `issue_votes`, `issue_history` | Who is affected, who confirmed or rejected a fix, every status change |
+| `reports` | Each person's own submission about an issue |
+| `departments`, `areas` | Routing, time limits, wards or zones |
+| `media`, `comments`, `notifications`, `limit_slots` | Photos and videos, discussion, updates, rate limiting |
+
+The schema is `src/lib/schema.ts` and the SQL made from it is in `drizzle/`. After changing the schema, run `npm run db:generate` and then `npm run db:migrate`.
+
 ## Code map
 
 | Path | What is there |
 |---|---|
+| `src/lib/schema.ts`, `src/lib/db.ts` | Tables and the connection (Drizzle ORM) |
 | `src/lib/workflow.ts` | Who may move an issue where, vote rules, scoring. No database code |
 | `src/lib/service.ts` | The only place that changes issues. Checks permission and writes history |
 | `src/lib/queries.ts`, `src/lib/analytics.ts` | Reading and reporting |
 | `src/app/actions/` | Server actions, the app's write API |
 | `src/app/{citizen,officer,worker,admin}/` | Screens for each role |
-| `tests/` | Rules, service (against a real local MongoDB), analytics, file handling |
+| `tests/` | Rules, service, permissions, analytics, file handling |
 
 ## Tests
 
-Rules, services and permissions, against a local MongoDB (in throwaway databases):
+Rules, services and permissions, on a real Postgres that starts by itself from `node_modules` and is thrown away afterwards. Your data is not touched:
 
 ```powershell
 npm test
 ```
 
-Every role's screens in a real browser (Microsoft Edge; set `E2E_CHANNEL=chrome` to use Chrome). This builds the app, serves it on port 3200 with its own database, `civicpulse_e2e`, and takes about five minutes:
+Every role's screens in a real browser (Microsoft Edge; set `E2E_CHANNEL=chrome` to use Chrome). This builds the app, serves it on port 3200 with its own throwaway database, and takes about five minutes. To run it against a hosted database instead (such as a Neon branch), set `E2E_DATABASE_URL` to a database named `civicpulse_e2e`, which gets emptied:
 
 ```powershell
 npm run e2e
@@ -86,13 +110,15 @@ npm run e2e
 
 `.github/workflows/ci.yml` runs lint, type-check, `npm test` and the build on each push. It does not run the browser tests.
 
-## Put it online (Vercel and MongoDB Atlas)
+## Put it online (Vercel and Neon)
 
-1. Create a free cluster on MongoDB Atlas, add a database user, and allow access from Vercel (Network Access).
-2. Push this folder to GitHub and import it in Vercel.
-3. In Vercel, add `MONGODB_URI`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` (your site's address) and `CRON_SECRET`.
-4. Deploy. Then create your own account on the site, and in Atlas change that user's `role` to `admin` in the `user` collection.
+1. Push this folder to GitHub and import it in Vercel.
+2. In Vercel, add `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` (your site's address) and `CRON_SECRET`.
+3. Use a database without demo accounts: a new Neon branch or database, set up with `npm run db:migrate`.
+4. Deploy. Create your own account on the site, then make it the admin in Neon's SQL editor: `update "user" set role = 'admin' where email = 'you@example.com';`
 5. Sign in as admin and create your departments and areas. Other people sign up, and you give them roles.
+
+`vercel.json` runs the app in Singapore (`sin1`), next to the database. If your database is elsewhere, change it: a far database makes every page slow.
 
 **Do not set `NEXT_PUBLIC_DEMO_LOGINS=true` or run the seed on a public site.** Anyone could then sign in as admin.
 
@@ -105,7 +131,7 @@ npm run e2e
 | Settings | Effect | Without them |
 |---|---|---|
 | `RESEND_API_KEY`, `EMAIL_FROM` | Email updates to people who verified their address | In-app notifications only |
-| `CLOUDINARY_*` | Photos and videos stored in Cloudinary | Stored in MongoDB |
+| `CLOUDINARY_*` | Photos and videos stored in Cloudinary | Stored in the database |
 
 These two have been written against the providers' documentation but **never run against a real account**. Test them once after adding your keys.
 
@@ -115,7 +141,7 @@ These two have been written against the providers' documentation but **never run
 - Photos are converted to JPEG and stripped of location data. MP4 location data is blanked. WebM files are stored as they are.
 - With Cloudinary on, anyone holding a file's link can view it.
 - Videos are limited to 4 MB.
-- Storing files in MongoDB fills a free database quickly. Use Cloudinary for real use.
+- Storing files in the database fills a free plan quickly. Use Cloudinary for real use.
 - Accounts do not have to verify their email, so one person can make several.
 - The map uses OpenStreetMap's free tiles, which are meant for light use.
 
@@ -124,4 +150,5 @@ These two have been written against the providers' documentation but **never run
 - Why `issues` and `reports` are separate: many people, one physical problem.
 - How two people acting at once cannot both succeed: each status change is conditional on the old status.
 - Why the reporter's vote comes first, and how that stops fake confirmations.
-- Geospatial queries with a `2dsphere` index for duplicates and repeats.
+- Finding duplicates by location: an indexed square search, then the exact distance.
+- Transactions and row locks, so a status change and its history are saved together.

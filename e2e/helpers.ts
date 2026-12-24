@@ -3,7 +3,7 @@ import { ACCOUNTS, unique, type LatLng, type Who } from "./fixtures";
 
 export const PASSWORD = "Demo@12345"; // the published demo password, see src/lib/demo.ts
 export const asset = (name: string) => `e2e/assets/${name}`;
-export const ISSUE_URL = /\/issues\/[a-f0-9]{24}$/;
+export const ISSUE_URL = /\/issues\/[a-f0-9-]{36}$/;
 
 /** Server-rendered controls ignore clicks until React has taken them over. */
 export async function hydrated(page: Page) {

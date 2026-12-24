@@ -1,20 +1,18 @@
-// Runs against a real local MongoDB, in its own database that is dropped afterwards.
-import mongoose from "mongoose";
+// Runs against a real Postgres database that is emptied first.
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Status } from "@/lib/constants";
+import type { Category, Status } from "@/lib/constants";
 import type { AppUser } from "@/lib/users";
 
-const session = vi.hoisted(() => {
-  process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/civicpulse_test_analytics";
-  return { user: null as unknown };
-});
+const session = vi.hoisted(() => ({ user: null as unknown }));
 
 // The admin actions need a signed-in admin and Next's cache, which do not exist outside a request.
 vi.mock("@/lib/session", () => ({ requireUser: async () => session.user }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 
-const { connectDb } = await import("@/lib/db");
-const { Department, Issue } = await import("@/lib/models");
+const { db } = await import("@/lib/db");
+const { departments, issues, user: userTable } = await import("@/lib/schema");
+const { closeDatabase, resetDatabase } = await import("./database");
 const { getAnalytics, getScorecard, formatDuration, formatRate } = await import("@/lib/analytics");
 const actions = await import("@/app/actions/admin");
 const { getUserById } = await import("@/lib/users");
@@ -23,9 +21,10 @@ const now = new Date("2026-06-30T00:00:00Z");
 const hoursAgo = (h: number) => new Date(now.getTime() - h * 3600_000);
 
 type Seed = {
+  id?: string;
   status: Status;
   departmentKey?: string;
-  category?: string;
+  category?: Category;
   ageHours?: number;
   takenHours?: number; // report to resolvedAt
   dueInHours?: number;
@@ -38,16 +37,18 @@ type Seed = {
 };
 
 async function addIssues(...seeds: Seed[]) {
-  await Issue.insertMany(
+  await db.insert(issues).values(
     seeds.map((s) => {
       const createdAt = hoursAgo(s.ageHours ?? 100);
       return {
+        id: s.id,
         title: s.title ?? "Secret title",
         description: "Secret description",
         category: s.category ?? "pothole",
         status: s.status,
         departmentKey: s.departmentKey,
-        location: { type: "Point", coordinates: [88.36, s.lat ?? 22.57] },
+        lat: s.lat ?? 22.57,
+        lng: 88.36,
         address: "Secret lane",
         reporterId: "secret-reporter",
         assigneeId: s.assigneeId,
@@ -60,15 +61,14 @@ async function addIssues(...seeds: Seed[]) {
         createdAt,
       };
     }),
-    { timestamps: false },
   );
 }
 
 async function addUser(role: AppUser["role"], departmentKey?: string) {
-  const _id = new mongoose.Types.ObjectId();
-  const user = { name: `${role}-${_id}`, email: `${_id}@x.test`, role, departmentKey };
-  await mongoose.connection.db!.collection("user").insertOne({ _id, ...user });
-  return { id: String(_id), ...user } as AppUser;
+  const id = crypto.randomUUID();
+  const user = { id, name: `${role}-${id}`, email: `${id}@x.test`, role, departmentKey };
+  await db.insert(userTable).values(user);
+  return user as AppUser;
 }
 
 function form(fields: Record<string, string | string[]>) {
@@ -79,26 +79,20 @@ function form(fields: Record<string, string | string[]>) {
   return data;
 }
 
-beforeAll(async () => {
-  await connectDb();
-  await mongoose.connection.db!.dropDatabase();
-  await Issue.syncIndexes();
-});
+beforeAll(resetDatabase);
 
 beforeEach(async () => {
-  await Issue.deleteMany({});
-  await Department.deleteMany({});
-  await mongoose.connection.db!.collection("user").deleteMany({});
-  await Department.create([
+  await db.delete(issues);
+  await db.delete(departments);
+  await db.delete(userTable);
+  await db.insert(userTable).values({ id: "secret-reporter", name: "Secret Reporter", email: "secret@x.test" });
+  await db.insert(departments).values([
     { key: "roads", name: "Roads", categories: ["pothole"], slaHours: 96 },
     { key: "water", name: "Water", categories: ["water_leak"], slaHours: 24 },
   ]);
 });
 
-afterAll(async () => {
-  await mongoose.connection.db!.dropDatabase();
-  await mongoose.disconnect();
-});
+afterAll(closeDatabase);
 
 describe("figures", () => {
   it("counts only confirmed issues as fixed and leaves out rejected and duplicate", async () => {
@@ -140,7 +134,7 @@ describe("figures", () => {
 
   it("groups nearby points and lists repeat problems", async () => {
     await addIssues(
-      { status: "submitted", departmentKey: "roads", lat: 22.5701 },
+      { id: "earlier", status: "submitted", departmentKey: "roads", lat: 22.5701 },
       { status: "confirmed", departmentKey: "roads", lat: 22.5702, takenHours: 1, ageHours: 200 },
       { status: "submitted", departmentKey: "roads", lat: 22.5703, repeatOfId: "earlier", title: "Back again" },
       { status: "submitted", departmentKey: "roads", lat: 22.6 },
@@ -154,10 +148,13 @@ describe("figures", () => {
   });
 
   it("publishes aggregates only", async () => {
-    await addIssues({ status: "confirmed", departmentKey: "roads", takenHours: 4, repeatOfId: "secret-earlier" });
+    await addIssues(
+      { id: "secret-earlier", status: "rejected", departmentKey: "roads" },
+      { status: "confirmed", departmentKey: "roads", takenHours: 4, repeatOfId: "secret-earlier" },
+    );
     const card = await getScorecard(now);
     expect(card.departments[0]).toMatchObject({ name: "Roads", confirmedRate: 1 });
-    expect(JSON.stringify(card)).not.toMatch(/secret|22\.5|[a-f0-9]{24}/i);
+    expect(JSON.stringify(card)).not.toMatch(/secret|22\.5|[a-f0-9]{8}-[a-f0-9]{4}/i);
   });
 
   it("copes with no issues and formats values", async () => {
@@ -186,14 +183,14 @@ describe("admin actions", () => {
     expect((await actions.createDepartmentAction({}, form({ ...parks, categories: [] }))).error).toContain("key");
     expect((await actions.createDepartmentAction({}, form({ ...parks, key: "x y" }))).error).toContain("Key");
     expect((await actions.createDepartmentAction({}, form({ ...parks, slaHours: "" }))).error).toBeTruthy();
-    expect(await Department.countDocuments()).toBe(3);
+    expect(await db.$count(departments)).toBe(3);
   });
 
   it("edits a department but does not rename a key that is in use", async () => {
-    const roads = (await Department.findOne({ key: "roads" }))!;
-    const edit = { departmentId: String(roads._id), name: "Roads and bridges", key: "roads", categories: ["pothole", "road_damage"], slaHours: "50" };
+    const [roads] = await db.select().from(departments).where(eq(departments.key, "roads"));
+    const edit = { departmentId: roads.id, name: "Roads and bridges", key: "roads", categories: ["pothole", "road_damage"], slaHours: "50" };
     expect(await actions.updateDepartmentAction({}, form(edit))).toEqual({ ok: true });
-    expect((await Department.findById(roads._id))!.slaHours).toBe(50);
+    expect((await db.select().from(departments).where(eq(departments.id, roads.id)))[0].slaHours).toBe(50);
 
     await addIssues({ status: "submitted", departmentKey: "roads" });
     const renamed = await actions.updateDepartmentAction({}, form({ ...edit, key: "streets" }));

@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { formatDuration, formatRate, getAnalytics } from "@/lib/analytics";
 import { CATEGORIES, CATEGORY_LABELS } from "@/lib/constants";
-import { connectDb } from "@/lib/db";
-import { Department } from "@/lib/models";
+import { db } from "@/lib/db";
+import { departments as departmentTable } from "@/lib/schema";
 import { requireUser } from "@/lib/session";
 import { listUsers } from "@/lib/users";
 import { Stat } from "./analytics/charts";
@@ -12,10 +12,9 @@ export const metadata: Metadata = { title: "Overview · CivicPulse" };
 
 export default async function AdminPage() {
   await requireUser(["admin"]);
-  await connectDb();
   const [data, departments, officers, workers] = await Promise.all([
     getAnalytics(),
-    Department.find().lean(),
+    db.select().from(departmentTable),
     listUsers({ role: "officer" }),
     listUsers({ role: "worker" }),
   ]);

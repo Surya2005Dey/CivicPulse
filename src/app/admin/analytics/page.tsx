@@ -1,9 +1,10 @@
+import { asc } from "drizzle-orm";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { formatDuration, formatRate, getAnalytics, type Metrics } from "@/lib/analytics";
 import { CATEGORY_LABELS, STATUS_LABELS } from "@/lib/constants";
-import { connectDb } from "@/lib/db";
-import { Department } from "@/lib/models";
+import { db } from "@/lib/db";
+import { departments as departmentTable } from "@/lib/schema";
 import { requireUser } from "@/lib/session";
 import { BarChart, Stat } from "./charts";
 
@@ -65,8 +66,7 @@ export default async function AnalyticsPage({
   const user = await requireUser(["admin", "officer"]);
   // An officer tied to a department is locked to it, whatever the address bar says.
   const locked = user.role === "officer" ? user.departmentKey : undefined;
-  await connectDb();
-  const departments = await Department.find().sort({ name: 1 }).lean();
+  const departments = await db.select().from(departmentTable).orderBy(asc(departmentTable.name));
   const requested = (await searchParams).department;
   const departmentKey = locked ?? departments.find((d) => d.key === requested)?.key;
   const data = await getAnalytics({ departmentKey });

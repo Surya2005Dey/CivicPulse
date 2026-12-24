@@ -1,15 +1,14 @@
-// Attacks on who may do what. Runs against a real local MongoDB, in its own database that is dropped
+// Attacks on who may do what. Runs against a real Postgres database that is emptied
 // afterwards. Sessions are real: people sign up through Better Auth and the actions read their cookie.
 import { readdirSync } from "node:fs";
 import path from "node:path";
-import mongoose from "mongoose";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import { renderToString } from "react-dom/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Role } from "@/lib/constants";
 import type { AppUser } from "@/lib/users";
 
 const request = vi.hoisted(() => {
-  process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/civicpulse_test_security";
   process.env.BETTER_AUTH_URL = "http://localhost:3100";
   process.env.BETTER_AUTH_SECRET = "security-test-only-secret-0123456789abcdef";
   process.env.CRON_SECRET = "security-test-only-cron-secret";
@@ -35,9 +34,10 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 
-const { connectDb } = await import("@/lib/db");
+const { db, pool } = await import("@/lib/db");
 const { auth } = await import("@/lib/auth");
-const { Area, Comment, Department, Issue, Media, Notification, Report } = await import("@/lib/models");
+const { areas, comments, departments, issueHistory, issues, media, notifications, reports, user } = await import("@/lib/schema");
+const { closeDatabase, resetDatabase } = await import("./database");
 const { getUserById, updateUserRole } = await import("@/lib/users");
 const service = await import("@/lib/service");
 const adminActions = await import("@/app/actions/admin");
@@ -73,8 +73,7 @@ function authRequest(route: string, body: unknown, options: { cookie?: string; o
 
 const cookieOf = (response: Response) => response.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
 
-const users = () => mongoose.connection.db!.collection("user");
-const userByEmail = (email: string) => users().findOne({ email });
+const userByEmail = async (email: string) => (await db.select().from(user).where(eq(user.email, email)))[0] ?? null;
 
 async function signUp(email: string, extra: Record<string, unknown> = {}) {
   const response = await authRequest("/sign-up/email", { email, password: PASSWORD, name: email.split("@")[0], ...extra });
@@ -134,19 +133,17 @@ async function newIssue(lat: number, category: "pothole" | "garbage" = "pothole"
 
 /** A fresh set of issues in every state the actions can act on. */
 async function seed() {
-  await Promise.all(
-    [Issue, Report, Media, Comment, Notification, Area, Department].map((model) => (model as typeof Issue).deleteMany({})),
-  );
+  // Deleting issues also removes their supporters, votes, history, reports, comments and notifications.
+  for (const table of [issues, media, notifications, areas, departments]) await db.delete(table);
   for (const [name, cast] of Object.entries(CAST)) {
     const departmentKey = "departmentKey" in cast ? cast.departmentKey : undefined;
     await updateUserRole(people[name as Persona].id, cast.role, departmentKey);
   }
-  const roads = await Department.create({ key: "roads", name: "Roads", categories: ["pothole"], slaHours: 72 });
-  await Department.create({ key: "waste", name: "Waste", categories: ["garbage"], slaHours: 48 });
+  const [roads] = await db.insert(departments).values({ key: "roads", name: "Roads", categories: ["pothole"], slaHours: 72 }).returning();
+  await db.insert(departments).values({ key: "waste", name: "Waste", categories: ["garbage"], slaHours: 48 });
 
   const submitted = await newIssue(22.57);
   const twin = await newIssue(22.57, "pothole", "neighbour");
-  await Issue.updateOne({ _id: twin }, { $set: { supporterIds: [people.neighbour.id] } });
   const garbage = await newIssue(22.57, "garbage");
   const verified = await newIssue(22.58);
   const assigned = await newIssue(22.59);
@@ -158,12 +155,18 @@ async function seed() {
   for (const id of [verified, assigned, inProgress, fixed]) await service.verifyIssue(officer, id);
   for (const id of [assigned, inProgress, fixed]) await service.assignIssue(officer, id, worker.id);
   for (const id of [inProgress, fixed]) await service.startWork(worker, id);
-  const after = await Media.create({ ownerId: worker.id, contentType: "image/jpeg", size: JPEG.length, data: Buffer.from(JPEG) });
-  await service.markFixed(worker, fixed, { mediaId: String(after._id) });
+  const [after] = await db
+    .insert(media)
+    .values({ ownerId: worker.id, contentType: "image/jpeg", size: JPEG.length, data: Buffer.from(JPEG) })
+    .returning();
+  await service.markFixed(worker, fixed, { mediaId: after.id });
 
   // Created after the issues, so "reassign existing issues" has something to do.
-  const area = await Area.create({ key: "north", name: "North", center: { type: "Point", coordinates: [88.36, 22.57] }, radiusMeters: 200 });
-  const notification = await Notification.create({ userId: people.citizen.id, issueId: submitted, message: "For the citizen only" });
+  const [area] = await db.insert(areas).values({ key: "north", name: "North", lat: 22.57, lng: 88.36, radiusMeters: 200 }).returning();
+  const [notification] = await db
+    .insert(notifications)
+    .values({ userId: people.citizen.id, issueId: submitted, message: "For the citizen only" })
+    .returning();
 
   ids = {
     submitted,
@@ -173,39 +176,33 @@ async function seed() {
     assigned,
     inProgress,
     fixed,
-    roads: String(roads._id),
-    area: String(area._id),
-    notification: String(notification._id),
+    roads: roads.id,
+    area: area.id,
+    notification: notification.id,
   };
 }
 
 /** Everything an action could change, so "refused" can mean "nothing happened". */
 async function snapshot() {
-  const names = ["issues", "reports", "media", "comments", "notifications", "departments", "areas", "user"];
-  const all = await Promise.all(names.map((n) => mongoose.connection.db!.collection(n).find().sort({ _id: 1 }).toArray()));
+  const tables = ["issues", "issue_supporters", "issue_votes", "issue_history", "reports", "media", "comments", "notifications", "departments", "areas", '"user"'];
+  const all = await Promise.all(tables.map(async (table) => (await pool.query(`select * from ${table} as t order by t::text`)).rows));
   return JSON.stringify(all);
 }
 
 beforeAll(async () => {
-  await connectDb();
-  expect(mongoose.connection.name).toBe("civicpulse_test_security"); // never drop anything else
-  await mongoose.connection.db!.dropDatabase();
-  await Promise.all([Issue.syncIndexes(), Area.syncIndexes(), Department.syncIndexes()]);
+  await resetDatabase();
   // Better Auth switches its origin check off under a test runner. Put it back, as on a real server.
   (await auth.$context).skipOriginCheck = false;
   for (const [name, cast] of Object.entries(CAST)) {
     const email = `${name.toLowerCase()}@x.test`;
     const { cookie } = await signUp(email);
-    const user = (await getUserById(String((await userByEmail(email))!._id)))!;
+    const signedUp = (await getUserById((await userByEmail(email))!.id))!;
     const departmentKey = "departmentKey" in cast ? cast.departmentKey : undefined;
-    people[name as Persona] = { ...user, role: cast.role, departmentKey, cookie };
+    people[name as Persona] = { ...signedUp, role: cast.role, departmentKey, cookie };
   }
 });
 
-afterAll(async () => {
-  if (mongoose.connection.name === "civicpulse_test_security") await mongoose.connection.db!.dropDatabase();
-  await mongoose.disconnect();
-});
+afterAll(closeDatabase);
 
 // ---------------------------------------------------------------------------------------------
 // Every server action, signed out and in every wrong role
@@ -260,7 +257,7 @@ const ACTIONS: Record<string, ActionCase> = {
     by: "citizen",
     call: () => issueActions.reportIssueAction({}, form({ ...REPORT, media: photo() })),
     succeeded: (outcome, changed) => {
-      expect(redirectedTo(outcome)).toMatch(/^REDIRECT \/issues\/[a-f0-9]{24}$/);
+      expect(redirectedTo(outcome)).toMatch(/^REDIRECT \/issues\/[a-f0-9-]{36}$/);
       expect(changed).toBe(true);
     },
   },
@@ -442,7 +439,7 @@ describe("departments, assignments and ownership", () => {
 describe("notifications belong to one person", () => {
   beforeEach(seed);
 
-  const unread = async () => (await Notification.findById(ids.notification))!.readAt ?? null;
+  const unread = async () => (await db.select().from(notifications).where(eq(notifications.id, ids.notification)))[0].readAt;
 
   it.each(["neighbour", "admin"] as const)("cannot be read, opened or marked by another %s", async (who) => {
     await as(who, () => notificationActions.markReadAction({}, form({ id: ids.notification })));
@@ -513,7 +510,7 @@ describe("route handlers", () => {
 
   it("serves media to signed-in people only", async () => {
     const { GET } = await import("@/app/api/media/[id]/route");
-    const id = String((await Media.findOne())!._id);
+    const id = (await db.select({ id: media.id }).from(media).limit(1))[0].id;
     const get = (who: Persona | { cookie: string } | null, mediaId: string) =>
       as(who, () => GET(new Request(`${ORIGIN}/api/media/x`), { params: Promise.resolve({ id: mediaId }) }));
 
@@ -535,7 +532,7 @@ describe("route handlers", () => {
     for (const who of [null, forged]) expect((await as(who, () => GET())).status).toBe(401);
     for (const who of ["citizen", "neighbour"] as const) {
       const response = await as(who, () => GET());
-      expect(await response.json()).toEqual({ count: await Notification.countDocuments({ userId: people[who].id, readAt: null }) });
+      expect(await response.json()).toEqual({ count: await db.$count(notifications, and(eq(notifications.userId, people[who].id), isNull(notifications.readAt))) });
       expect(response.headers.get("cache-control")).toContain("no-store");
     }
   });
@@ -696,12 +693,12 @@ describe("hostile input", () => {
 
   it("ignores fields a report may not set", async () => {
     const extra = { status: "confirmed", reporterId: people.neighbour.id, departmentKey: "waste", areaKey: "north", escalationLevel: "2" };
-    const before = await Issue.countDocuments();
+    const before = await db.$count(issues);
     await expect(as("citizen", () => issueActions.reportIssueAction({}, form({ ...REPORT, lat: "22.7", ...extra })))).rejects.toThrow(
       "REDIRECT /issues/",
     );
-    expect(await Issue.countDocuments()).toBe(before + 1);
-    const issue = (await Issue.findOne().sort({ createdAt: -1 }))!;
+    expect(await db.$count(issues)).toBe(before + 1);
+    const [issue] = await db.select().from(issues).orderBy(desc(issues.createdAt)).limit(1);
     expect([issue.status, issue.reporterId, issue.departmentKey, issue.areaKey ?? null, issue.escalationLevel]).toEqual([
       "submitted",
       people.citizen.id,
@@ -728,11 +725,13 @@ describe("hostile input", () => {
   it("cuts very long free text to its limit", async () => {
     const long = "x".repeat(100_000);
     await as("citizen", () => issueActions.addCommentAction({}, form({ issueId: ids.submitted, body: long })));
-    expect((await Comment.findOne().sort({ createdAt: -1 }))!.body).toHaveLength(1000);
+    expect((await db.select().from(comments).orderBy(desc(comments.createdAt)).limit(1))[0].body).toHaveLength(1000);
     await as("neighbour", () => issueActions.supportIssueAction({}, form({ issueId: ids.submitted, description: long })));
-    expect((await Report.findOne({ reporterId: people.neighbour.id, issueId: ids.submitted }))!.description).toHaveLength(2000);
+    const [added] = await db.select().from(reports).where(and(eq(reports.reporterId, people.neighbour.id), eq(reports.issueId, ids.submitted)));
+    expect(added.description).toHaveLength(2000);
     await as("roadsOfficer", () => issueActions.rejectIssueAction({}, form({ issueId: ids.submitted, note: long })));
-    expect((await Issue.findById(ids.submitted))!.history.at(-1)!.note).toHaveLength(500);
+    const [last] = await db.select().from(issueHistory).where(eq(issueHistory.issueId, ids.submitted)).orderBy(desc(issueHistory.id)).limit(1);
+    expect(last.note).toHaveLength(500);
   });
 
   it("ignores bad notification ids", async () => {
@@ -770,11 +769,21 @@ describe("hostile input", () => {
 
   it("searches users literally, not as a pattern", async () => {
     const { listUsers } = await import("@/lib/users");
-    for (const search of [".*", "(a+)+$", "[", "\\"]) expect(await listUsers({}, { search })).toEqual([]);
+    for (const search of [".*", "(a+)+$", "[", "\\", "%", "_"]) expect(await listUsers({}, { search })).toEqual([]);
+  });
+
+  // Postgres refuses this character outright, so it must be dropped before it reaches the database.
+  it("copes with the NUL character in text, ids and searches", async () => {
+    await service.addComment(people.neighbour, ids.submitted, "before\0after");
+    expect((await db.select().from(comments).orderBy(desc(comments.createdAt)).limit(1))[0].body).toBe("beforeafter");
+    expect(await as("citizen", () => notificationActions.markReadAction({}, form({ id: "x\0y" })))).toEqual({ ok: true });
+    await rejected("admin", () => adminActions.deleteAreaAction({}, form({ areaId: "x\0y" })));
+    const { listUsers } = await import("@/lib/users");
+    expect(await listUsers({}, { search: "\0nobody" })).toEqual([]);
   });
 
   it("enforces the hourly limits for requests sent one at a time", async () => {
-    await Comment.deleteMany({});
+    await db.delete(comments);
     for (let i = 0; i < 20; i++) await service.addComment(people.neighbour, ids.submitted, "again");
     await expect(service.addComment(people.neighbour, ids.submitted, "again")).rejects.toThrow("Too many comments");
   });
@@ -798,7 +807,7 @@ describe("known defects", () => {
     try {
       await check((await authRequest("/update-user", { name }, { cookie })).status);
     } finally {
-      await users().deleteOne({ email });
+      await db.delete(user).where(eq(user.email, email));
     }
   }
 
@@ -806,18 +815,11 @@ describe("known defects", () => {
     expect(await usersPage()).toContain("neighbour@x.test");
   });
 
-  // update-user takes any JSON value as the name and stores it as it is.
+  // update-user takes any JSON value as the name.
   it("keeps the admin Users page working whatever a citizen calls themselves", async () => {
-    // The null makes MongoDB sort this account first, so it makes the 50 citizens shown however many there are.
-    const others = Array.from({ length: 55 }, (_, i) => ({ name: `filler ${i}`, email: `filler${i}@x.test`, role: "citizen" }));
-    await users().insertMany(others);
-    try {
-      await withName([null, { crash: true }], async () => {
-        expect(await usersPage()).toContain("admin@x.test");
-      });
-    } finally {
-      await users().deleteMany({ email: /^filler\d+@x\.test$/ });
-    }
+    await withName([null, { crash: true }], async () => {
+      expect(await usersPage()).toContain("admin@x.test");
+    });
   });
 
   it("refuses a name that is not a short string", async () => {
@@ -827,16 +829,16 @@ describe("known defects", () => {
   // The limits count first and write afterwards, so requests sent together all pass the count.
   it("holds the hourly comment limit against requests sent together", async () => {
     await Promise.allSettled(Array.from({ length: 60 }, () => service.addComment(people.neighbour, ids.submitted, "flood")));
-    expect(await Comment.countDocuments({ authorId: people.neighbour.id })).toBeLessThanOrEqual(20);
+    expect(await db.$count(comments, eq(comments.authorId, people.neighbour.id))).toBeLessThanOrEqual(20);
   });
 
   it("holds the hourly report limit against requests sent together", async () => {
-    await Issue.deleteMany({});
+    await db.delete(issues);
     await Promise.allSettled(Array.from({ length: 30 }, () => newIssue(22.57, "pothole", "neighbour")));
-    expect(await Issue.countDocuments({ reporterId: people.neighbour.id })).toBeLessThanOrEqual(10);
+    expect(await db.$count(issues, eq(issues.reporterId, people.neighbour.id))).toBeLessThanOrEqual(10);
   });
 
-  // Finite but impossible coordinates reach MongoDB's $near, which throws.
+  // Finite but impossible coordinates must not reach the database search.
   it("answers out-of-range coordinates from the similar-issue search with nothing", async () => {
     await expect(as("citizen", () => issueActions.findSimilarAction(1000, 1000, "pothole"))).resolves.toEqual([]);
   });

@@ -1,3 +1,5 @@
+import { eq } from "drizzle-orm";
+import { issues } from "../src/lib/schema";
 import { testDb } from "./db";
 import { expect, north, spot, test, unique } from "./fixtures";
 import { asset, expectStatus, fileReport, fillReport, ISSUE_URL, section, visit } from "./helpers";
@@ -34,7 +36,7 @@ test("a nearby report of the same kind is offered, and supporting it adds to it"
   const extras = section(page, "Added by others affected");
   await expect(extras).toContainText("I drive past this every day.");
   await expect.poll(() => extras.getByRole("img").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
-  expect(await testDb().collection("issues").countDocuments({ title })).toBe(1);
+  expect(await testDb().$count(issues, eq(issues.title, title))).toBe(1);
 
   await page.goto("/citizen");
   await expect(page.getByRole("link", { name: new RegExp(title) })).toBeVisible();

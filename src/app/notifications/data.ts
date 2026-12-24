@@ -1,6 +1,7 @@
 // Read side for notifications. Only call with the id of the signed-in user.
-import { connectDb } from "@/lib/db";
-import { Notification } from "@/lib/models";
+import { and, desc, eq, isNull } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { notifications } from "@/lib/schema";
 
 export type NotificationItem = {
   id: string;
@@ -11,18 +12,21 @@ export type NotificationItem = {
 };
 
 export async function unreadCount(userId: string): Promise<number> {
-  await connectDb();
-  return Notification.countDocuments({ userId, readAt: null });
+  return db.$count(notifications, and(eq(notifications.userId, userId), isNull(notifications.readAt)));
 }
 
 export async function listNotifications(userId: string, limit = 100): Promise<NotificationItem[]> {
-  await connectDb();
-  const docs = await Notification.find({ userId }).sort({ createdAt: -1 }).limit(limit).lean();
-  return docs.map((doc) => ({
-    id: String(doc._id),
-    message: doc.message,
-    issueId: doc.issueId || undefined,
-    read: Boolean(doc.readAt),
-    createdAt: new Date((doc as unknown as { createdAt: Date }).createdAt).toISOString(),
+  const rows = await db
+    .select()
+    .from(notifications)
+    .where(eq(notifications.userId, userId))
+    .orderBy(desc(notifications.createdAt))
+    .limit(limit);
+  return rows.map((row) => ({
+    id: row.id,
+    message: row.message,
+    issueId: row.issueId ?? undefined,
+    read: Boolean(row.readAt),
+    createdAt: row.createdAt.toISOString(),
   }));
 }

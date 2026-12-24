@@ -1,24 +1,17 @@
-import mongoose from "mongoose";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import * as schema from "./schema";
 
-const uri = process.env.MONGODB_URI ?? "mongodb://127.0.0.1:27017/civicpulse";
+// One pool per server process. It opens no connection until the first query.
+const cache = globalThis as unknown as { pgPool?: Pool };
 
-const cache = globalThis as unknown as {
-  mongooseReady?: Promise<typeof mongoose>;
-  authClient?: InstanceType<typeof mongoose.mongo.MongoClient>;
-};
-
-export function connectDb() {
-  if (!cache.mongooseReady) {
-    cache.mongooseReady = mongoose.connect(uri).catch((error) => {
-      cache.mongooseReady = undefined;
-      throw error;
-    });
-  }
-  return cache.mongooseReady;
+function createPool() {
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 5 });
+  // Neon closes idle connections when it goes to sleep. Without this the process would crash.
+  pool.on("error", (error) => console.error("database connection lost", error.message));
+  return pool;
 }
 
-/** A plain driver client for Better Auth. It connects by itself on first use. */
-export function getAuthDb() {
-  cache.authClient ??= new mongoose.mongo.MongoClient(uri);
-  return cache.authClient.db();
-}
+export const pool = (cache.pgPool ??= createPool());
+export const db = drizzle(pool, { schema });
+export type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];

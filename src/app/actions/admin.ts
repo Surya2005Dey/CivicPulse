@@ -1,13 +1,13 @@
 "use server";
 
-import mongoose from "mongoose";
+import { and, arrayOverlaps, eq, inArray, ne } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import type { ActionState } from "@/app/actions/issues";
 import { CATEGORIES, CATEGORY_LABELS, ROLES } from "@/lib/constants";
-import { connectDb } from "@/lib/db";
+import { db } from "@/lib/db";
 import { ServiceError } from "@/lib/errors";
-import { Area, Department, Issue } from "@/lib/models";
+import { areas, departments, issues } from "@/lib/schema";
 import { coordinate, reassignAreas } from "@/lib/service";
 import { requireUser } from "@/lib/session";
 import { getUserById, listUsers, updateUserRole } from "@/lib/users";
@@ -28,7 +28,7 @@ const departmentSchema = z.object({
 });
 
 const userSchema = z.object({
-  userId: z.string().refine((id) => mongoose.isValidObjectId(id), "User not found."),
+  userId: z.string().min(1, "User not found.").max(100, "User not found."),
   role: z.enum(ROLES, "Choose a role."),
   departmentKey: z.string().trim().max(32),
 });
@@ -61,11 +61,16 @@ const readDepartment = (form: FormData) =>
 
 /** A key must be unique, and a category may be routed to one department only. */
 async function assertNoClash(input: z.infer<typeof departmentSchema>, ownId?: string) {
-  const others = ownId ? { _id: { $ne: ownId } } : {};
-  if (await Department.exists({ ...others, key: input.key })) {
+  const others = ownId ? ne(departments.id, ownId) : undefined;
+  if (await db.$count(departments, and(others, eq(departments.key, input.key)))) {
     throw new ServiceError("Another department already uses this key.");
   }
-  const clash = await Department.findOne({ ...others, categories: { $in: input.categories } }).lean();
+  if (!input.categories.length) return;
+  const [clash] = await db
+    .select()
+    .from(departments)
+    .where(and(others, arrayOverlaps(departments.categories, input.categories)))
+    .limit(1);
   if (clash) {
     const taken = input.categories.filter((c) => clash.categories.includes(c)).map((c) => CATEGORY_LABELS[c]);
     throw new ServiceError(`${taken.join(", ")} already belongs to ${clash.name}. Remove it there first.`);
@@ -76,9 +81,8 @@ export async function createDepartmentAction(_prev: ActionState, form: FormData)
   await requireUser(["admin"]);
   return run(async () => {
     const input = readDepartment(form);
-    await connectDb();
     await assertNoClash(input);
-    await Department.create(input);
+    await db.insert(departments).values(input);
   });
 }
 
@@ -87,18 +91,17 @@ export async function updateDepartmentAction(_prev: ActionState, form: FormData)
   return run(async () => {
     const id = String(form.get("departmentId") ?? "");
     const input = readDepartment(form);
-    await connectDb();
-    const current = mongoose.isValidObjectId(id) ? await Department.findById(id).lean() : null;
+    const [current] = await db.select().from(departments).where(eq(departments.id, id));
     if (!current) throw new ServiceError("Department not found.");
     await assertNoClash(input, id);
     // Issues and staff point at the key, so renaming a used key would strand them.
     if (input.key !== current.key) {
       const used =
-        (await Issue.exists({ departmentKey: current.key })) ||
+        (await db.$count(issues, eq(issues.departmentKey, current.key))) > 0 ||
         (await listUsers({ departmentKey: current.key })).length > 0;
       if (used) throw new ServiceError("The key cannot change because issues or staff already use it.");
     }
-    await Department.updateOne({ _id: id }, { $set: input });
+    await db.update(departments).set(input).where(eq(departments.id, id));
   });
 }
 
@@ -117,11 +120,11 @@ export async function updateUserRoleAction(_prev: ActionState, form: FormData): 
     // Only officers and field workers belong to a department.
     const departmentKey =
       input.role === "officer" || input.role === "worker" ? input.departmentKey || undefined : undefined;
-    if (departmentKey && !(await Department.exists({ key: departmentKey }))) {
+    if (departmentKey && !(await db.$count(departments, eq(departments.key, departmentKey)))) {
       throw new ServiceError("Department not found.");
     }
     if (target.role === "worker" && input.role !== "worker") {
-      const tasks = await Issue.countDocuments({ assigneeId: target.id, status: { $in: ["assigned", "in_progress"] } });
+      const tasks = await db.$count(issues, and(eq(issues.assigneeId, target.id), inArray(issues.status, ["assigned", "in_progress"])));
       if (tasks) {
         throw new ServiceError(`${target.name} still has ${tasks} unfinished task(s). Reassign or finish them first.`);
       }
@@ -151,14 +154,12 @@ const readArea = (form: FormData) =>
   parse(areaSchema, { name: form.get("name") ?? "", radiusMeters: form.get("radiusMeters") ?? "" });
 
 function readCenter(form: FormData) {
-  const { lat, lng } = parse(centerSchema, { lat: form.get("lat") ?? "", lng: form.get("lng") ?? "" });
-  return { type: "Point" as const, coordinates: [lng, lat] };
+  return parse(centerSchema, { lat: form.get("lat") ?? "", lng: form.get("lng") ?? "" });
 }
 
 async function findArea(form: FormData) {
   const id = String(form.get("areaId") ?? "");
-  await connectDb();
-  const area = mongoose.isValidObjectId(id) ? await Area.findById(id).lean() : null;
+  const [area] = await db.select().from(areas).where(eq(areas.id, id));
   if (!area) throw new ServiceError("Area not found.");
   return area;
 }
@@ -167,10 +168,9 @@ export async function createAreaAction(_prev: ActionState, form: FormData): Prom
   await requireUser(["admin"]);
   return run(async () => {
     const key = parse(areaKeySchema, form.get("key") ?? "");
-    const input = { ...readArea(form), key, center: readCenter(form) };
-    await connectDb();
-    if (await Area.exists({ key })) throw new ServiceError("Another area already uses this key.");
-    await Area.create(input);
+    const input = { ...readArea(form), key, ...readCenter(form) };
+    if (await db.$count(areas, eq(areas.key, key))) throw new ServiceError("Another area already uses this key.");
+    await db.insert(areas).values(input);
   });
 }
 
@@ -182,7 +182,7 @@ export async function updateAreaAction(_prev: ActionState, form: FormData): Prom
     // An untouched map sends neither value, which keeps the current centre.
     const center = form.get("lat") || form.get("lng") ? readCenter(form) : undefined;
     const area = await findArea(form);
-    await Area.updateOne({ _id: area._id }, { $set: center ? { ...input, center } : input });
+    await db.update(areas).set({ ...input, ...center }).where(eq(areas.id, area.id));
   });
 }
 
@@ -190,7 +190,7 @@ export async function deleteAreaAction(_prev: ActionState, form: FormData): Prom
   await requireUser(["admin"]);
   return run(async () => {
     const area = await findArea(form);
-    await Area.deleteOne({ _id: area._id });
+    await db.delete(areas).where(eq(areas.id, area.id));
     // Only this area's issues: they move to an overlapping area, or to none.
     await reassignAreas({ areaKey: area.key });
   });

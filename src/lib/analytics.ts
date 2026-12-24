@@ -1,8 +1,9 @@
 // Read side for dashboards and the public scorecard. Rejected and merged issues are left out everywhere.
 // Only "confirmed" counts as a fix. "closed_unconfirmed" is always reported separately.
+import { and, asc, desc, eq, notInArray } from "drizzle-orm";
 import { CATEGORIES, OPEN_STATUSES, type Category, type Status } from "./constants";
-import { connectDb } from "./db";
-import { Area, Department, Issue } from "./models";
+import { db } from "./db";
+import { areas as areaTable, departments as departmentTable, issues } from "./schema";
 
 export type Metrics = {
   total: number;
@@ -60,17 +61,19 @@ export type Analytics = {
 export type Scorecard = { totals: Metrics; departments: DepartmentMetrics[]; areas: AreaMetrics[] };
 
 type Row = {
-  _id: unknown;
+  id: string;
   status: Status;
   category: Category;
-  departmentKey?: string | null;
-  areaKey?: string | null;
+  departmentKey: string | null;
+  areaKey: string | null;
   createdAt: Date;
   dueAt: Date;
-  fixedAt?: Date | null;
-  resolvedAt?: Date | null;
-  reopenCount?: number;
-  location?: { coordinates: number[] };
+  fixedAt: Date | null;
+  resolvedAt: Date | null;
+  reopenCount: number;
+  // Only loaded for signed-in staff. The public scorecard never reads them.
+  lat?: number;
+  lng?: number;
   address?: string | null;
   title?: string;
   repeatOfId?: string | null;
@@ -78,7 +81,25 @@ type Row = {
 
 type Group = { key: string; name: string };
 
-const METRIC_FIELDS = "status category departmentKey areaKey createdAt dueAt fixedAt resolvedAt reopenCount";
+const METRIC_COLUMNS = {
+  id: issues.id,
+  status: issues.status,
+  category: issues.category,
+  departmentKey: issues.departmentKey,
+  areaKey: issues.areaKey,
+  createdAt: issues.createdAt,
+  dueAt: issues.dueAt,
+  fixedAt: issues.fixedAt,
+  resolvedAt: issues.resolvedAt,
+  reopenCount: issues.reopenCount,
+};
+const PLACE_COLUMNS = {
+  lat: issues.lat,
+  lng: issues.lng,
+  address: issues.address,
+  title: issues.title,
+  repeatOfId: issues.repeatOfId,
+};
 const MAX_HOTSPOTS = 10;
 const MAX_REPEATS = 20;
 
@@ -116,20 +137,26 @@ function measure(rows: Row[], now: Date): Metrics {
   };
 }
 
-async function load(fields: string, departmentKey?: string) {
-  await connectDb();
-  const query: Record<string, unknown> = { status: { $nin: ["rejected", "duplicate"] } };
-  if (departmentKey) query.departmentKey = departmentKey;
+async function load(columns: typeof METRIC_COLUMNS & Partial<typeof PLACE_COLUMNS>, departmentKey?: string) {
   const [rows, departments, areas] = await Promise.all([
-    Issue.find(query).select(fields).sort({ createdAt: -1 }).lean(),
-    Department.find(departmentKey ? { key: departmentKey } : {}).sort({ name: 1 }).lean(),
-    Area.find().select("key name").sort({ name: 1 }).lean(),
+    db
+      .select(columns as typeof METRIC_COLUMNS)
+      .from(issues)
+      .where(
+        and(
+          notInArray(issues.status, ["rejected", "duplicate"]),
+          departmentKey ? eq(issues.departmentKey, departmentKey) : undefined,
+        ),
+      )
+      .orderBy(desc(issues.createdAt)),
+    db
+      .select({ key: departmentTable.key, name: departmentTable.name })
+      .from(departmentTable)
+      .where(departmentKey ? eq(departmentTable.key, departmentKey) : undefined)
+      .orderBy(asc(departmentTable.name)),
+    db.select({ key: areaTable.key, name: areaTable.name }).from(areaTable).orderBy(asc(areaTable.name)),
   ]);
-  return {
-    rows: rows as unknown as Row[],
-    departments: departments as unknown as Group[],
-    areas: areas as unknown as Group[],
-  };
+  return { rows: rows as Row[], departments: departments as Group[], areas: areas as Group[] };
 }
 
 function breakdown(rows: Row[], groups: Group[], keyOf: (row: Row) => string | null | undefined, rest: string, now: Date) {
@@ -156,8 +183,8 @@ const byArea = (rows: Row[], areas: Group[], now: Date) =>
 function findHotspots(rows: Row[]): Hotspot[] {
   const cells = new Map<string, Hotspot>();
   for (const row of rows) {
-    if (!row.location) continue;
-    const [lng, lat] = row.location.coordinates;
+    const { lat, lng } = row;
+    if (lat === undefined || lng === undefined) continue;
     const key = `${lat.toFixed(3)},${lng.toFixed(3)}`;
     let cell = cells.get(key);
     if (!cell) {
@@ -178,7 +205,7 @@ function findHotspots(rows: Row[]): Hotspot[] {
 /** Full figures for signed-in staff. Pass departmentKey to limit everything to one department. */
 export async function getAnalytics(options: { departmentKey?: string; now?: Date } = {}): Promise<Analytics> {
   const now = options.now ?? new Date();
-  const { rows, departments, areas } = await load(`${METRIC_FIELDS} location address title repeatOfId`, options.departmentKey);
+  const { rows, departments, areas } = await load({ ...METRIC_COLUMNS, ...PLACE_COLUMNS }, options.departmentKey);
   const repeats = rows.filter((r) => r.repeatOfId);
   return {
     totals: measure(rows, now),
@@ -193,7 +220,7 @@ export async function getAnalytics(options: { departmentKey?: string; now?: Date
     hotspots: findHotspots(rows),
     repeatCount: repeats.length,
     repeats: repeats.slice(0, MAX_REPEATS).map((r) => ({
-      id: String(r._id),
+      id: r.id,
       previousIssueId: r.repeatOfId!,
       title: r.title ?? "",
       category: r.category,
@@ -206,7 +233,7 @@ export async function getAnalytics(options: { departmentKey?: string; now?: Date
 
 /** Public figures: numbers, department names and area names only. It never loads titles, places or people. */
 export async function getScorecard(now = new Date()): Promise<Scorecard> {
-  const data = await load(METRIC_FIELDS);
+  const data = await load(METRIC_COLUMNS);
   const departments = byDepartment(data.rows, data.departments, now);
   const areas = byArea(data.rows, data.areas, now);
   for (const row of [...departments, ...areas]) delete row.key;

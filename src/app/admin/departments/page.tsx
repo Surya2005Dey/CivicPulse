@@ -1,9 +1,10 @@
+import { asc } from "drizzle-orm";
 import type { Metadata } from "next";
 import { createDepartmentAction, updateDepartmentAction } from "@/app/actions/admin";
 import { ActionForm, SubmitButton } from "@/components/ActionForm";
 import { CATEGORIES, CATEGORY_LABELS, DEFAULT_SLA_HOURS, type Category } from "@/lib/constants";
-import { connectDb } from "@/lib/db";
-import { Department } from "@/lib/models";
+import { db } from "@/lib/db";
+import { departments as departmentTable } from "@/lib/schema";
 import { requireUser } from "@/lib/session";
 
 export const metadata: Metadata = { title: "Departments · CivicPulse" };
@@ -58,14 +59,7 @@ function Fields({ values, owners }: { values?: Values; owners: Map<string, Value
 
 export default async function DepartmentsPage() {
   await requireUser(["admin"]);
-  await connectDb();
-  const departments: Values[] = (await Department.find().sort({ name: 1 }).lean()).map((d) => ({
-    id: String(d._id),
-    name: d.name,
-    key: d.key,
-    categories: [...d.categories],
-    slaHours: d.slaHours,
-  }));
+  const departments: Values[] = await db.select().from(departmentTable).orderBy(asc(departmentTable.name));
   const owners = new Map(departments.flatMap((d) => d.categories.map((c) => [c, d] as const)));
 
   return (

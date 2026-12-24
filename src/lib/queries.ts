@@ -1,8 +1,9 @@
 // Read side. Everything returned here is a plain object that can be passed to client components.
-import mongoose from "mongoose";
-import { OPEN_STATUSES, type Category, type Priority, type Status } from "./constants";
-import { connectDb } from "./db";
-import { Area, Issue, Media, Report } from "./models";
+import { and, asc, between, desc, eq, inArray, like, type SQL } from "drizzle-orm";
+import { DUPLICATE_RADIUS_METERS, OPEN_STATUSES, type Category, type Priority, type Status } from "./constants";
+import { db } from "./db";
+import { distanceMeters } from "./geo";
+import { areas, issueSupporters, issues, media, reports } from "./schema";
 import { priorityScore } from "./workflow";
 
 export type IssueSummary = {
@@ -44,33 +45,37 @@ export type IssueDetail = IssueSummary & {
   history: { action: string; from?: string; to: string; actorName?: string; actorRole?: string; note?: string; at: string }[];
 };
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
-export function toSummary(doc: any): IssueSummary {
-  const createdAt = new Date(doc.createdAt);
-  const dueAt = new Date(doc.dueAt);
-  const overdue = OPEN_STATUSES.includes(doc.status) && dueAt.getTime() < Date.now();
+/** Load these with every issue that is turned into a summary. */
+export const WITH_SUPPORTERS = {
+  supporters: { columns: { userId: true as const }, orderBy: [asc(issueSupporters.createdAt)] },
+};
+
+type IssueRow = typeof issues.$inferSelect & { supporters: { userId: string }[] };
+
+export function toSummary(row: IssueRow): IssueSummary {
+  const overdue = OPEN_STATUSES.includes(row.status) && row.dueAt.getTime() < Date.now();
   return {
-    id: String(doc._id),
-    title: doc.title,
-    category: doc.category,
-    priority: doc.priority,
-    status: doc.status,
-    lng: doc.location.coordinates[0],
-    lat: doc.location.coordinates[1],
-    address: doc.address || undefined,
-    departmentKey: doc.departmentKey || undefined,
-    supporterCount: doc.supporterIds?.length ?? 1,
-    assigneeName: doc.assigneeName || undefined,
-    reopenCount: doc.reopenCount ?? 0,
-    escalationLevel: doc.escalationLevel ?? 0,
-    isRepeat: Boolean(doc.repeatOfId),
-    createdAt: createdAt.toISOString(),
-    dueAt: dueAt.toISOString(),
+    id: row.id,
+    title: row.title,
+    category: row.category,
+    priority: row.priority,
+    status: row.status,
+    lat: row.lat,
+    lng: row.lng,
+    address: row.address || undefined,
+    departmentKey: row.departmentKey || undefined,
+    supporterCount: row.supporters.length,
+    assigneeName: row.assigneeName || undefined,
+    reopenCount: row.reopenCount,
+    escalationLevel: row.escalationLevel,
+    isRepeat: Boolean(row.repeatOfId),
+    createdAt: row.createdAt.toISOString(),
+    dueAt: row.dueAt.toISOString(),
     overdue,
     score: priorityScore({
-      priority: doc.priority,
-      supporterCount: doc.supporterIds?.length ?? 1,
-      ageHours: (Date.now() - createdAt.getTime()) / 3600_000,
+      priority: row.priority,
+      supporterCount: row.supporters.length,
+      ageHours: (Date.now() - row.createdAt.getTime()) / 3600_000,
       overdue,
     }),
   };
@@ -86,48 +91,85 @@ export type IssueFilter = {
 };
 
 export async function listIssues(filter: IssueFilter = {}, limit = 200): Promise<IssueSummary[]> {
-  await connectDb();
-  const query: Record<string, unknown> = {};
-  if (filter.statuses) query.status = { $in: filter.statuses };
-  if (filter.category) query.category = filter.category;
-  if (filter.priority) query.priority = filter.priority;
-  if (filter.departmentKey) query.departmentKey = filter.departmentKey;
-  if (filter.assigneeId) query.assigneeId = filter.assigneeId;
-  if (filter.supporterId) query.supporterIds = filter.supporterId;
-  const docs = await Issue.find(query).sort({ createdAt: -1 }).limit(limit).lean();
-  return docs.map(toSummary);
+  const rows = await db.query.issues.findMany({
+    where: (t) =>
+      and(
+        filter.statuses ? inArray(t.status, filter.statuses) : undefined,
+        filter.category ? eq(t.category, filter.category) : undefined,
+        filter.priority ? eq(t.priority, filter.priority) : undefined,
+        filter.departmentKey ? eq(t.departmentKey, filter.departmentKey) : undefined,
+        filter.assigneeId ? eq(t.assigneeId, filter.assigneeId) : undefined,
+        filter.supporterId
+          ? inArray(
+              t.id,
+              db.select({ id: issueSupporters.issueId }).from(issueSupporters).where(eq(issueSupporters.userId, filter.supporterId)),
+            )
+          : undefined,
+      ),
+    with: WITH_SUPPORTERS,
+    orderBy: (t) => desc(t.createdAt),
+    limit,
+  });
+  return rows.map(toSummary);
+}
+
+/**
+ * Issues within the duplicate radius of a point, nearest first. A square is cut out by
+ * the database, then the exact circle is measured here.
+ */
+export async function issuesNear(at: { lat: number; lng: number }, ...conditions: SQL[]) {
+  const latSpan = DUPLICATE_RADIUS_METERS / 111_000;
+  const lngSpan = latSpan / Math.max(Math.cos((at.lat * Math.PI) / 180), 0.01);
+  const rows = await db.query.issues.findMany({
+    where: and(
+      between(issues.lat, at.lat - latSpan, at.lat + latSpan),
+      between(issues.lng, at.lng - lngSpan, at.lng + lngSpan),
+      ...conditions,
+    ),
+    with: WITH_SUPPORTERS,
+    limit: 200,
+  });
+  return rows
+    .map((row) => ({ row, distance: distanceMeters(at, row) }))
+    .filter((found) => found.distance <= DUPLICATE_RADIUS_METERS)
+    .sort((a, b) => a.distance - b.distance)
+    .map((found) => found.row);
 }
 
 export async function getIssue(id: string): Promise<IssueDetail | null> {
-  if (!mongoose.isValidObjectId(id)) return null;
-  await connectDb();
-  const doc: any = await Issue.findById(id).lean();
-  if (!doc) return null;
-  const iso = (d: unknown) => (d ? new Date(d as Date).toISOString() : undefined);
+  const row = await db.query.issues.findFirst({
+    where: (t) => eq(t.id, id),
+    with: {
+      ...WITH_SUPPORTERS,
+      votes: { orderBy: (t, { asc }) => asc(t.at) },
+      history: { orderBy: (t, { asc }) => asc(t.id) },
+    },
+  });
+  if (!row) return null;
   return {
-    ...toSummary(doc),
-    description: doc.description,
-    reporterId: doc.reporterId,
-    supporterIds: doc.supporterIds ?? [],
-    voterIds: doc.voterIds ?? [],
-    assigneeId: doc.assigneeId || undefined,
-    mediaId: doc.mediaId || undefined,
-    fixMediaId: doc.fixMediaId || undefined,
-    fixNote: doc.fixNote || undefined,
-    fixDistanceMeters: doc.fixDistanceMeters ?? undefined,
-    fixedAt: iso(doc.fixedAt),
-    resolvedAt: iso(doc.resolvedAt),
-    duplicateOfId: doc.duplicateOfId || undefined,
-    repeatOfId: doc.repeatOfId || undefined,
-    votes: (doc.votes ?? []).map((v: any) => ({ userId: v.userId, verdict: v.verdict, note: v.note || undefined, at: iso(v.at)! })),
-    history: (doc.history ?? []).map((h: any) => ({
+    ...toSummary(row),
+    description: row.description,
+    reporterId: row.reporterId,
+    supporterIds: row.supporters.map((supporter) => supporter.userId),
+    voterIds: row.voterIds,
+    assigneeId: row.assigneeId ?? undefined,
+    mediaId: row.mediaId ?? undefined,
+    fixMediaId: row.fixMediaId ?? undefined,
+    fixNote: row.fixNote || undefined,
+    fixDistanceMeters: row.fixDistanceMeters ?? undefined,
+    fixedAt: row.fixedAt?.toISOString(),
+    resolvedAt: row.resolvedAt?.toISOString(),
+    duplicateOfId: row.duplicateOfId ?? undefined,
+    repeatOfId: row.repeatOfId ?? undefined,
+    votes: row.votes.map((v) => ({ userId: v.userId, verdict: v.verdict, note: v.note || undefined, at: v.at.toISOString() })),
+    history: row.history.map((h) => ({
       action: h.action,
       from: h.from || undefined,
       to: h.to,
       actorName: h.actorName || undefined,
       actorRole: h.actorRole || undefined,
       note: h.note || undefined,
-      at: iso(h.at)!,
+      at: h.at.toISOString(),
     })),
   };
 }
@@ -135,36 +177,32 @@ export async function getIssue(id: string): Promise<IssueDetail | null> {
 export type AreaSummary = { id: string; key: string; name: string; lat: number; lng: number; radiusMeters: number };
 
 export async function listAreas(): Promise<AreaSummary[]> {
-  await connectDb();
-  const docs: any[] = await Area.find().sort({ name: 1 }).lean();
-  return docs.map((d) => ({
-    id: String(d._id),
-    key: d.key,
-    name: d.name,
-    lat: d.center.coordinates[1],
-    lng: d.center.coordinates[0],
-    radiusMeters: d.radiusMeters,
-  }));
+  return db
+    .select({ id: areas.id, key: areas.key, name: areas.name, lat: areas.lat, lng: areas.lng, radiusMeters: areas.radiusMeters })
+    .from(areas)
+    .orderBy(asc(areas.name));
 }
 
 export async function videoIds(ids: (string | undefined)[]): Promise<Set<string>> {
-  await connectDb();
-  const wanted = ids.filter((id): id is string => Boolean(id) && mongoose.isValidObjectId(id));
-  const docs: any[] = await Media.find({ _id: { $in: wanted }, contentType: /^video\// }).select("_id").lean();
-  return new Set(docs.map((d) => String(d._id)));
+  const wanted = ids.filter((id): id is string => Boolean(id));
+  if (!wanted.length) return new Set();
+  const rows = await db
+    .select({ id: media.id })
+    .from(media)
+    .where(and(inArray(media.id, wanted), like(media.contentType, "video/%")));
+  return new Set(rows.map((row) => row.id));
 }
 
 /** What other affected people added. Deliberately carries no user ids or names. */
 export async function extraReports(issue: IssueDetail) {
-  await connectDb();
-  const docs: any[] = await Report.find({ issueId: issue.id }).sort({ createdAt: 1 }).limit(50).lean();
-  return docs
+  const rows = await db.select().from(reports).where(eq(reports.issueId, issue.id)).orderBy(asc(reports.createdAt)).limit(50);
+  return rows
     .filter((r) => !(r.reporterId === issue.reporterId && r.description === issue.description))
     .filter((r) => r.description || r.mediaId)
     .map((r) => ({
-      id: String(r._id),
-      description: (r.description as string) || undefined,
-      mediaId: (r.mediaId as string) || undefined,
-      createdAt: new Date(r.createdAt).toISOString(),
+      id: r.id,
+      description: r.description || undefined,
+      mediaId: r.mediaId ?? undefined,
+      createdAt: r.createdAt.toISOString(),
     }));
 }

@@ -1,21 +1,17 @@
-import mongoose from "mongoose";
-import { connectDb } from "@/lib/db";
-import { Media } from "@/lib/models";
+import { eq } from "drizzle-orm";
+import { db } from "@/lib/db";
+import { media } from "@/lib/schema";
 import { getSessionUser } from "@/lib/session";
-
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   if (!(await getSessionUser())) return new Response("Sign in first", { status: 401 });
   const { id } = await context.params;
-  if (!mongoose.isValidObjectId(id)) return new Response("Not found", { status: 404 });
-  await connectDb();
-  const media: any = await Media.findById(id);
-  if (!media) return new Response("Not found", { status: 404 });
-  if (media.url) return Response.redirect(media.url, 302);
-  const data = new Uint8Array(media.data);
+  const [file] = await db.select().from(media).where(eq(media.id, id));
+  if (!file) return new Response("Not found", { status: 404 });
+  if (file.url) return Response.redirect(file.url, 302);
+  const data = new Uint8Array(file.data!);
   const headers: Record<string, string> = {
-    "Content-Type": media.contentType,
+    "Content-Type": file.contentType,
     "Cache-Control": "private, max-age=86400",
     "X-Content-Type-Options": "nosniff",
     "Accept-Ranges": "bytes",

@@ -1,5 +1,5 @@
 // The only place that changes issues. Every change checks who is asking and writes history.
-import mongoose from "mongoose";
+import { and, eq, gte, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CATEGORIES,
@@ -16,17 +16,15 @@ import {
   type Category,
   type Status,
 } from "./constants";
-import { connectDb } from "./db";
+import { db, type Transaction } from "./db";
 import { ServiceError } from "./errors";
 import { distanceMeters } from "./geo";
 import { withinLimit } from "./limits";
-import { Comment, Department, Issue, Media, Report } from "./models";
 import { notify } from "./notify";
-import { listAreas, toSummary, type AreaSummary, type IssueSummary } from "./queries";
+import { issuesNear, listAreas, toSummary, type AreaSummary, type IssueSummary } from "./queries";
+import { comments, departments, issueHistory, issues, issueSupporters, issueVotes, media, reports } from "./schema";
 import { getUserById, listUsers, officersFor, type AppUser } from "./users";
 import { RULES, canTransition, decideVotes, dueDate, type Action } from "./workflow";
-
-/* eslint-disable @typescript-eslint/no-explicit-any */
 
 export const coordinate = (min: number, max: number) =>
   z.string().trim().min(1, "Set the location first.").pipe(z.coerce.number<string>().min(min).max(max));
@@ -42,23 +40,23 @@ export const reportSchema = z.object({
 });
 export type ReportInput = z.infer<typeof reportSchema>;
 
-const point = (lat: number, lng: number) => ({ type: "Point" as const, coordinates: [lng, lat] });
-
-function oid(id: string) {
-  if (!mongoose.isValidObjectId(id)) throw new ServiceError("Issue not found.");
-  return id;
-}
-
 async function loadIssue(id: string) {
-  await connectDb();
-  const issue: any = await Issue.findById(oid(id)).lean();
-  if (!issue) throw new ServiceError("Issue not found.");
-  return issue;
+  const row = await db.query.issues.findFirst({
+    where: (t) => eq(t.id, id),
+    with: { supporters: { columns: { userId: true }, orderBy: (t, { asc }) => asc(t.createdAt) } },
+  });
+  if (!row) throw new ServiceError("Issue not found.");
+  return { ...row, supporterIds: row.supporters.map((supporter) => supporter.userId) };
 }
+type LoadedIssue = Awaited<ReturnType<typeof loadIssue>>;
 
 async function departmentFor(category: Category) {
-  const department: any = await Department.findOne({ categories: category }).lean();
-  return { key: department?.key as string | undefined, slaHours: (department?.slaHours as number) ?? DEFAULT_SLA_HOURS };
+  const [department] = await db
+    .select()
+    .from(departments)
+    .where(sql`${category} = any(${departments.categories})`)
+    .limit(1);
+  return { key: department?.key, slaHours: department?.slaHours ?? DEFAULT_SLA_HOURS };
 }
 
 /** The area whose circle contains the point; the nearest centre if several do. */
@@ -74,44 +72,44 @@ export function pickArea(areas: AreaSummary[], at: { lat: number; lng: number })
 /** Recomputes the area of existing issues from the areas as they are now. Returns how many changed. */
 export async function reassignAreas(filter: { areaKey?: string } = {}) {
   const areas = await listAreas();
-  const issues: any[] = await Issue.find(filter).select("location areaKey").lean();
-  const changes = issues.flatMap((issue) => {
-    const [lng, lat] = issue.location.coordinates;
-    const areaKey = pickArea(areas, { lat, lng });
-    if ((issue.areaKey ?? undefined) === areaKey) return [];
-    const update = areaKey ? { $set: { areaKey } } : { $unset: { areaKey: 1 as const } };
-    // timestamps off: moving a boundary is not activity on the issue.
-    return [{ updateOne: { filter: { _id: issue._id }, update, timestamps: false } }];
-  });
-  if (changes.length) await Issue.bulkWrite(changes);
-  return changes.length;
+  const rows = await db
+    .select({ id: issues.id, lat: issues.lat, lng: issues.lng, areaKey: issues.areaKey })
+    .from(issues)
+    .where(filter.areaKey ? eq(issues.areaKey, filter.areaKey) : undefined);
+  const moves = new Map<string | null, string[]>();
+  for (const row of rows) {
+    const areaKey = pickArea(areas, row) ?? null;
+    if (row.areaKey === areaKey) continue;
+    moves.set(areaKey, [...(moves.get(areaKey) ?? []), row.id]);
+  }
+  for (const [areaKey, ids] of moves) {
+    // updatedAt is kept: moving a boundary is not activity on the issue.
+    await db.update(issues).set({ areaKey, updatedAt: sql`${issues.updatedAt}` }).where(inArray(issues.id, ids));
+  }
+  return [...moves.values()].reduce((total, ids) => total + ids.length, 0);
 }
 
 async function requireOwnMedia(mediaId: string, ownerId: string) {
-  const ok = mongoose.isValidObjectId(mediaId) && (await Media.exists({ _id: mediaId, ownerId }));
-  if (!ok) throw new ServiceError("Upload the photo again.");
+  const [found] = await db
+    .select({ id: media.id })
+    .from(media)
+    .where(and(eq(media.id, mediaId), eq(media.ownerId, ownerId)));
+  if (!found) throw new ServiceError("Upload the photo again.");
 }
 
 /** Open issues of the same category close to this point. */
 export async function findSimilar(lat: number, lng: number, category: Category): Promise<IssueSummary[]> {
-  await connectDb();
-  const docs = await Issue.find({
-    category,
-    status: { $in: OPEN_STATUSES },
-    location: { $near: { $geometry: point(lat, lng), $maxDistance: DUPLICATE_RADIUS_METERS } },
-  })
-    .limit(5)
-    .lean();
-  return docs.map(toSummary);
+  const rows = await issuesNear({ lat, lng }, eq(issues.category, category), inArray(issues.status, OPEN_STATUSES));
+  return rows.slice(0, 5).map(toSummary);
 }
 
 const TOO_MANY_REPORTS = "You have filed many reports in the last hour. Please try again later.";
 const anHourAgo = () => new Date(Date.now() - 3600_000);
-const reportsThisHour = (userId: string) => Issue.countDocuments({ reporterId: userId, createdAt: { $gte: anHourAgo() } });
+const reportsThisHour = (userId: string) =>
+  db.$count(issues, and(eq(issues.reporterId, userId), gte(issues.createdAt, anHourAgo())));
 
 // The assert* checks also run before a file is stored, so refused requests leave nothing behind.
 export async function assertCanReport(user: AppUser) {
-  await connectDb();
   if ((await reportsThisHour(user.id)) >= MAX_REPORTS_PER_HOUR) throw new ServiceError(TOO_MANY_REPORTS);
 }
 
@@ -131,8 +129,7 @@ export async function assertCanMarkFixed(user: AppUser, issueId: string) {
 }
 
 export async function discardMedia(mediaId: string, ownerId: string) {
-  await connectDb();
-  await Media.deleteOne({ _id: mediaId, ownerId });
+  await db.delete(media).where(and(eq(media.id, mediaId), eq(media.ownerId, ownerId)));
 }
 
 export function createIssue(user: AppUser, input: ReportInput, mediaId?: string): Promise<string> {
@@ -143,35 +140,46 @@ export function createIssue(user: AppUser, input: ReportInput, mediaId?: string)
 
 async function saveIssue(user: AppUser, input: ReportInput, mediaId?: string): Promise<string> {
   if (mediaId) await requireOwnMedia(mediaId, user.id);
-  const location = point(input.lat, input.lng);
   const department = await departmentFor(input.category);
   const since = new Date(Date.now() - REPEAT_WINDOW_DAYS * 86400_000);
-  const earlier: any = await Issue.findOne({
-    category: input.category,
-    status: { $in: ["confirmed", "closed_unconfirmed"] },
-    resolvedAt: { $gte: since },
-    location: { $near: { $geometry: location, $maxDistance: DUPLICATE_RADIUS_METERS } },
-  }).lean();
+  const [earlier] = await issuesNear(
+    input,
+    eq(issues.category, input.category),
+    inArray(issues.status, ["confirmed", "closed_unconfirmed"]),
+    gte(issues.resolvedAt, since),
+  );
+  const areaKey = pickArea(await listAreas(), input);
 
   const now = new Date();
-  const issue = await Issue.create({
-    title: input.title,
-    description: input.description,
-    category: input.category,
-    priority: input.priority,
-    location,
-    address: input.address,
-    departmentKey: department.key,
-    areaKey: pickArea(await listAreas(), input),
-    reporterId: user.id,
-    supporterIds: [user.id],
-    mediaId,
-    dueAt: dueDate(now, department.slaHours, input.priority),
-    repeatOfId: earlier ? String(earlier._id) : undefined,
-    history: [{ action: "submit", to: "submitted", actorId: user.id, actorName: "Citizen", actorRole: user.role, at: now }],
+  const id = await db.transaction(async (tx) => {
+    const [issue] = await tx
+      .insert(issues)
+      .values({
+        title: input.title,
+        description: input.description,
+        category: input.category,
+        priority: input.priority,
+        lat: input.lat,
+        lng: input.lng,
+        address: input.address,
+        departmentKey: department.key,
+        areaKey,
+        reporterId: user.id,
+        mediaId,
+        dueAt: dueDate(now, department.slaHours, input.priority),
+        repeatOfId: earlier?.id,
+        createdAt: now,
+      })
+      .returning({ id: issues.id });
+    await tx.insert(issueSupporters).values({ issueId: issue.id, userId: user.id });
+    await tx
+      .insert(issueHistory)
+      .values({ issueId: issue.id, action: "submit", to: "submitted", actorId: user.id, actorName: "Citizen", actorRole: user.role, at: now });
+    await tx
+      .insert(reports)
+      .values({ issueId: issue.id, reporterId: user.id, description: input.description, mediaId, lat: input.lat, lng: input.lng });
+    return issue.id;
   });
-  const id = String(issue._id);
-  await Report.create({ issueId: id, reporterId: user.id, description: input.description, mediaId, location });
 
   const officers = await officersFor(department.key);
   // Without a department, only city-wide officers would hear of it, so tell the admins too.
@@ -180,56 +188,91 @@ async function saveIssue(user: AppUser, input: ReportInput, mediaId?: string): P
   return id;
 }
 
+/** Holds the issue's row until the transaction ends, so its status cannot change meanwhile. */
+async function lockStatus(tx: Transaction, issueId: string) {
+  const [row] = await tx.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).for("update");
+  return row?.status;
+}
+
 /** "I have this problem too": adds to an existing issue instead of creating a new one. */
 export async function supportIssue(user: AppUser, issueId: string, description?: string, mediaId?: string) {
   const issue = await loadIssue(issueId);
   if (mediaId) await requireOwnMedia(mediaId, user.id);
-  const updated = await Issue.updateOne(
-    { _id: issue._id, status: { $in: OPEN_STATUSES }, supporterIds: { $ne: user.id } },
-    { $addToSet: { supporterIds: user.id } },
-  );
-  if (updated.modifiedCount === 0) throw new ServiceError("You already support this issue, or it is no longer open.");
-  await Report.create({
-    issueId,
-    reporterId: user.id,
-    description: description?.trim().slice(0, 2000),
-    mediaId,
-    location: issue.location,
+  await db.transaction(async (tx) => {
+    const status = await lockStatus(tx, issueId);
+    const added =
+      status && OPEN_STATUSES.includes(status)
+        ? await tx.insert(issueSupporters).values({ issueId, userId: user.id }).onConflictDoNothing().returning()
+        : [];
+    if (!added.length) throw new ServiceError("You already support this issue, or it is no longer open.");
+    await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, issueId));
+    await tx.insert(reports).values({
+      issueId,
+      reporterId: user.id,
+      description: description?.trim().slice(0, 2000),
+      mediaId,
+      lat: issue.lat,
+      lng: issue.lng,
+    });
   });
 }
 
-function assertDepartment(user: AppUser, issue: any) {
+function assertDepartment(user: AppUser, issue: LoadedIssue) {
   if (user.role === "officer" && user.departmentKey && issue.departmentKey !== user.departmentKey) {
     throw new ServiceError("This issue belongs to another department.");
   }
 }
 
 /**
- * Applies one transition. The filter includes the old status, so two people
- * acting at the same moment cannot both succeed.
+ * Applies one transition and records it. The update also checks the old status, so two
+ * people acting at the same moment cannot both succeed.
  */
 async function move(
-  issue: any,
+  issue: LoadedIssue,
   action: Action,
   actor: AppUser | "system",
-  options: { set?: Record<string, unknown>; inc?: Record<string, number>; note?: string; match?: Record<string, unknown> } = {},
+  options: {
+    set?: Partial<typeof issues.$inferInsert>;
+    countReopen?: boolean;
+    note?: string;
+    /** Only if this person is still the assignee. */
+    assigneeId?: string;
+    /** Further changes that must happen together with the transition. */
+    also?: (tx: Transaction) => Promise<unknown>;
+  } = {},
 ) {
   const role = actor === "system" ? "system" : actor.role;
-  const from = issue.status as Status;
+  const from = issue.status;
   if (!canTransition(action, from, role)) {
     throw new ServiceError(`Not allowed while the issue is "${STATUS_LABELS[from]}".`);
   }
   const to = RULES[action].to;
   const actorName = actor === "system" ? "System" : actor.role === "citizen" ? "Citizen" : actor.name;
-  const update: Record<string, unknown> = {
-    $set: { status: to, ...options.set },
-    $push: {
-      history: { action, from, to, actorId: actor === "system" ? undefined : actor.id, actorName, actorRole: role, note: options.note, at: new Date() },
-    },
-  };
-  if (options.inc) update.$inc = options.inc;
-  const result = await Issue.updateOne({ _id: issue._id, status: from, ...options.match }, update);
-  if (result.modifiedCount === 0) throw new ServiceError("The issue changed while you were working. Refresh and try again.");
+  await db.transaction(async (tx) => {
+    const changed = await tx
+      .update(issues)
+      .set({ ...options.set, status: to, ...(options.countReopen && { reopenCount: sql`${issues.reopenCount} + 1` }) })
+      .where(
+        and(
+          eq(issues.id, issue.id),
+          eq(issues.status, from),
+          options.assigneeId ? eq(issues.assigneeId, options.assigneeId) : undefined,
+        ),
+      )
+      .returning({ id: issues.id });
+    if (!changed.length) throw new ServiceError("The issue changed while you were working. Refresh and try again.");
+    await tx.insert(issueHistory).values({
+      issueId: issue.id,
+      action,
+      from,
+      to,
+      actorId: actor === "system" ? null : actor.id,
+      actorName,
+      actorRole: role,
+      note: options.note,
+    });
+    await options.also?.(tx);
+  });
   return to;
 }
 
@@ -271,26 +314,32 @@ export async function markDuplicate(user: AppUser, issueId: string, targetIssueI
   assertDepartment(user, issue);
   assertDepartment(user, target);
   if (!OPEN_STATUSES.includes(target.status)) throw new ServiceError("The target issue is not open.");
-  const [lng, lat] = issue.location.coordinates;
-  const [targetLng, targetLat] = target.location.coordinates;
-  const apart = distanceMeters({ lat, lng }, { lat: targetLat, lng: targetLng });
-  if (target.category !== issue.category || apart > DUPLICATE_RADIUS_METERS) {
+  if (target.category !== issue.category || distanceMeters(issue, target) > DUPLICATE_RADIUS_METERS) {
     throw new ServiceError("Only a nearby issue of the same category can be a duplicate.");
   }
-  await move(issue, "markDuplicate", user, { set: { duplicateOfId: targetIssueId }, note: `Merged into "${target.title}"` });
-  await Issue.updateOne({ _id: target._id }, { $addToSet: { supporterIds: { $each: issue.supporterIds } } });
-  await Report.updateMany({ issueId }, { $set: { issueId: targetIssueId } });
+  await move(issue, "markDuplicate", user, {
+    set: { duplicateOfId: targetIssueId },
+    note: `Merged into "${target.title}"`,
+    also: async (tx) => {
+      await tx
+        .insert(issueSupporters)
+        .values(issue.supporterIds.map((userId) => ({ issueId: target.id, userId })))
+        .onConflictDoNothing();
+      await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, target.id));
+      await tx.update(reports).set({ issueId: targetIssueId }).where(eq(reports.issueId, issueId));
+    },
+  });
   await notify(issue.supporterIds, targetIssueId, `Your report was merged with: ${target.title}`);
 }
 
-function assertAssignee(user: AppUser, issue: any) {
+function assertAssignee(user: AppUser, issue: LoadedIssue) {
   if (user.role !== "worker" || issue.assigneeId !== user.id) throw new ServiceError("This task is not assigned to you.");
 }
 
 export async function startWork(user: AppUser, issueId: string) {
   const issue = await loadIssue(issueId);
   assertAssignee(user, issue);
-  await move(issue, "start", user, { match: { assigneeId: user.id } });
+  await move(issue, "start", user, { assigneeId: user.id });
   await notify(issue.supporterIds, issueId, `Work started: ${issue.title}`);
 }
 
@@ -304,18 +353,17 @@ export async function markFixed(
   await requireOwnMedia(input.mediaId, user.id);
   let distance: number | undefined;
   if (Number.isFinite(input.lat) && Number.isFinite(input.lng)) {
-    const [lng, lat] = issue.location.coordinates;
-    distance = Math.round(distanceMeters({ lat, lng }, { lat: input.lat!, lng: input.lng! }));
+    distance = Math.round(distanceMeters(issue, { lat: input.lat!, lng: input.lng! }));
   }
   const where = distance === undefined ? "Location not shared" : `Photo sent from ${distance} m away`;
   await move(issue, "markFixed", user, {
-    match: { assigneeId: user.id },
+    assigneeId: user.id,
+    also: (tx) => tx.delete(issueVotes).where(eq(issueVotes.issueId, issueId)),
     set: {
       fixMediaId: input.mediaId,
       fixNote: input.note?.trim().slice(0, 500),
       fixDistanceMeters: distance ?? null,
       fixedAt: new Date(),
-      votes: [],
       voterIds: issue.supporterIds,
     },
     note: where,
@@ -329,7 +377,7 @@ export async function voteOnFix(user: AppUser, issueId: string, verdict: "fixed"
 
   // The reporter may still reopen for a few days after the issue closed without an answer.
   if (issue.status === "closed_unconfirmed") {
-    const age = Date.now() - new Date(issue.resolvedAt).getTime();
+    const age = Date.now() - issue.resolvedAt!.getTime();
     if (!isReporter || verdict !== "not_fixed" || age > LATE_REOPEN_DAYS * 86400_000) {
       throw new ServiceError("Voting on this issue has closed.");
     }
@@ -341,37 +389,42 @@ export async function voteOnFix(user: AppUser, issueId: string, verdict: "fixed"
   if (!issue.voterIds.includes(user.id)) {
     throw new ServiceError("Only people who reported or supported this before the fix can vote.");
   }
-  const updated: any = await Issue.findOneAndUpdate(
-    { _id: issue._id, status: "fixed", "votes.userId": { $ne: user.id } },
-    { $push: { votes: { userId: user.id, verdict, note: note?.trim().slice(0, 500), at: new Date() } } },
-    { returnDocument: "after" },
-  ).lean();
-  if (!updated) throw new ServiceError("You have already voted.");
+  const votes = await db.transaction(async (tx) => {
+    if ((await lockStatus(tx, issueId)) !== "fixed") throw new ServiceError("There is no fix waiting for your answer.");
+    const added = await tx
+      .insert(issueVotes)
+      .values({ issueId, userId: user.id, verdict, note: note?.trim().slice(0, 500) })
+      .onConflictDoNothing()
+      .returning();
+    if (!added.length) throw new ServiceError("You have already voted.");
+    return tx.select().from(issueVotes).where(eq(issueVotes.issueId, issueId));
+  });
 
-  const decision = decideVotes(updated.votes, updated.reporterId);
+  const decision = decideVotes(votes, issue.reporterId);
   if (decision === "confirm") {
-    await move(updated, "confirm", "system", { set: { resolvedAt: new Date() } });
-    await notify([...updated.supporterIds, updated.assigneeId], issueId, `Confirmed fixed: ${updated.title}`);
+    await move(issue, "confirm", "system", { set: { resolvedAt: new Date() } });
+    await notify([...issue.supporterIds, issue.assigneeId], issueId, `Confirmed fixed: ${issue.title}`);
   } else if (decision === "reopen") {
-    await reopen(updated, note);
+    await reopen(issue, note);
   }
 }
 
-async function reopen(issue: any, note?: string) {
+async function reopen(issue: LoadedIssue, note?: string) {
   // The deadline and escalation stay as they were: a failed fix earns no extra time.
   await move(issue, "reopen", "system", {
     set: { resolvedAt: null },
-    inc: { reopenCount: 1 },
+    countReopen: true,
     note: note?.trim().slice(0, 500) || "Citizens say it is not fixed",
   });
-  const officers = await officersFor(issue.departmentKey);
-  await notify([...officers.map((o) => o.id), issue.assigneeId, ...issue.supporterIds], String(issue._id), `Reopened: ${issue.title}`);
+  const officers = await officersFor(issue.departmentKey ?? undefined);
+  await notify([...officers.map((o) => o.id), issue.assigneeId, ...issue.supporterIds], issue.id, `Reopened: ${issue.title}`);
 }
 
 /** Called by the scheduled sweep once the reporter's time to answer is over. */
 export async function settleExpiredFix(issueId: string) {
   const issue = await loadIssue(issueId);
-  const decision = decideVotes(issue.votes, issue.reporterId, true);
+  const votes = await db.select().from(issueVotes).where(eq(issueVotes.issueId, issueId));
+  const decision = decideVotes(votes, issue.reporterId, true);
   if (decision === "reopen") return reopen(issue);
   const action = decision === "confirm" ? "confirm" : "autoClose";
   await move(issue, action, "system", {
@@ -392,9 +445,9 @@ export async function addComment(user: AppUser, issueId: string, body: string) {
   await withinLimit(
     `comment:${user.id}`,
     MAX_COMMENTS_PER_HOUR,
-    () => Comment.countDocuments({ authorId: user.id, createdAt: { $gte: anHourAgo() } }),
+    () => db.$count(comments, and(eq(comments.authorId, user.id), gte(comments.createdAt, anHourAgo()))),
     "Too many comments in the last hour. Please try again later.",
-    () => Comment.create({ issueId, authorId: user.id, authorName, authorRole: user.role, body: text.slice(0, 1000) }),
+    () => db.insert(comments).values({ issueId, authorId: user.id, authorName, authorRole: user.role, body: text.slice(0, 1000) }),
   );
   const interested = [issue.reporterId, issue.assigneeId].filter((id) => id !== user.id);
   await notify(interested, issueId, `New comment on: ${issue.title}`);

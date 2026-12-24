@@ -1,30 +1,27 @@
-// Runs against a real local MongoDB, in its own database that is dropped afterwards.
-import mongoose from "mongoose";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+// Runs against a real Postgres database that is emptied first.
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { AppUser } from "@/lib/users";
 
-vi.hoisted(() => {
-  process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/civicpulse_test";
-});
-
-const { connectDb } = await import("@/lib/db");
-const { Issue, Media, Notification } = await import("@/lib/models");
+const { db } = await import("@/lib/db");
+const schema = await import("@/lib/schema");
+const { getIssue } = await import("@/lib/queries");
+const { closeDatabase, resetDatabase } = await import("./database");
 const service = await import("@/lib/service");
 const { runSweep } = await import("@/lib/jobs");
 
 const users: Record<string, AppUser> = {};
 
 async function addUser(key: string, role: AppUser["role"], departmentKey?: string) {
-  const _id = new mongoose.Types.ObjectId();
-  await mongoose.connection.db!.collection("user").insertOne({ _id, name: key, email: `${key}@x.test`, role, departmentKey });
-  users[key] = { id: String(_id), name: key, email: `${key}@x.test`, role, departmentKey };
+  const [row] = await db.insert(schema.user).values({ name: key, email: `${key}@x.test`, role, departmentKey }).returning();
+  users[key] = { id: row.id, name: key, email: `${key}@x.test`, role, departmentKey };
 }
 
 const input = { title: "Deep pothole here", description: "A deep pothole on the road.", category: "pothole" as const, priority: "medium" as const, lat: 22.57, lng: 88.36 };
 
 async function photoFor(user: AppUser) {
-  const media = await Media.create({ ownerId: user.id, contentType: "image/jpeg", size: 1, data: Buffer.from([1]) });
-  return String(media._id);
+  const [row] = await db.insert(schema.media).values({ ownerId: user.id, contentType: "image/jpeg", size: 1, data: Buffer.from([1]) }).returning();
+  return row.id;
 }
 
 async function reachFixed() {
@@ -36,12 +33,11 @@ async function reachFixed() {
   return id;
 }
 
-const statusOf = async (id: string) => (await Issue.findById(id))!.status;
+const issueRow = async (id: string) => (await db.select().from(schema.issues).where(eq(schema.issues.id, id)))[0];
+const statusOf = async (id: string) => (await issueRow(id)).status;
 
 beforeAll(async () => {
-  await connectDb();
-  await mongoose.connection.db!.dropDatabase();
-  await Issue.syncIndexes();
+  await resetDatabase();
   await addUser("asha", "citizen");
   await addUser("ravi", "citizen");
   await addUser("officer", "officer");
@@ -51,21 +47,18 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  await Issue.deleteMany({});
-  await Notification.deleteMany({});
+  await db.delete(schema.issues);
+  await db.delete(schema.notifications);
 });
 
-afterAll(async () => {
-  await mongoose.connection.db!.dropDatabase();
-  await mongoose.disconnect();
-});
+afterAll(closeDatabase);
 
 describe("the full path", () => {
   it("goes from report to confirmed", async () => {
     const id = await reachFixed();
     expect(await statusOf(id)).toBe("fixed");
     await service.voteOnFix(users.asha, id, "fixed");
-    const issue = (await Issue.findById(id))!;
+    const issue = (await getIssue(id))!;
     expect(issue.status).toBe("confirmed");
     expect(issue.history.map((h) => h.action)).toEqual(["submit", "verify", "assign", "start", "markFixed", "confirm"]);
   });
@@ -118,9 +111,9 @@ describe("rules found by review", () => {
 
   it("does not give a failed fix a new deadline", async () => {
     const id = await reachFixed();
-    const before = (await Issue.findById(id))!.dueAt.getTime();
+    const before = (await issueRow(id)).dueAt.getTime();
     await service.voteOnFix(users.asha, id, "not_fixed");
-    expect((await Issue.findById(id))!.dueAt.getTime()).toBe(before);
+    expect((await issueRow(id)).dueAt.getTime()).toBe(before);
   });
 
   it("only merges a nearby issue of the same category", async () => {
@@ -147,14 +140,14 @@ describe("duplicates and repeats", () => {
     const second = await service.createIssue(users.ravi, input);
     await service.markDuplicate(users.officer, second, first);
     expect(await statusOf(second)).toBe("duplicate");
-    expect((await Issue.findById(first))!.supporterIds).toContain(users.ravi.id);
+    expect((await getIssue(first))!.supporterIds).toContain(users.ravi.id);
   });
 
   it("flags a problem that comes back soon after a fix", async () => {
     const id = await reachFixed();
     await service.voteOnFix(users.asha, id, "fixed");
     const again = await service.createIssue(users.ravi, input);
-    expect((await Issue.findById(again))!.repeatOfId).toBe(id);
+    expect((await issueRow(again)).repeatOfId).toBe(id);
   });
 });
 
@@ -166,7 +159,7 @@ describe("scheduled sweep", () => {
     const first = await runSweep(later);
     expect(first).toEqual({ closed: 1, escalated: 2 });
     expect(await statusOf(fixed)).toBe("closed_unconfirmed");
-    expect((await Issue.findById(open))!.escalationLevel).toBe(2);
+    expect((await issueRow(open)).escalationLevel).toBe(2);
     expect(await runSweep(later)).toEqual({ closed: 0, escalated: 0 });
   });
 });

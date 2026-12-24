@@ -1,5 +1,5 @@
 import { type Page } from "@playwright/test";
-import { issueDoc, testDb } from "./db";
+import { areaDoc, departmentDoc, issueDoc } from "./db";
 import { expect, spot, test, unique, type LatLng } from "./fixtures";
 import { alertIn, assignIssue, fileReport, signUp, verifyIssue, visit } from "./helpers";
 
@@ -49,13 +49,13 @@ test("departments can be created and edited", async ({ actor }) => {
   // A second save without touching anything keeps the values.
   await saved.getByRole("button", { name: "Save changes" }).click();
   await expect(saved.getByRole("button", { name: "Save changes" })).toBeEnabled();
-  await expect.poll(async () => (await testDb().collection("departments").findOne({ key }))?.slaHours).toBe(36);
-  await expect.poll(async () => (await testDb().collection("departments").findOne({ key }))?.categories).toEqual(["other"]);
+  await expect.poll(async () => (await departmentDoc(key))?.slaHours).toBe(36);
+  await expect.poll(async () => (await departmentDoc(key))?.categories).toEqual(["other"]);
 
   // Give the category back, so "other" stays unrouted for the other tests.
   await saved.getByRole("checkbox", { name: "Other" }).uncheck();
   await saved.getByRole("button", { name: "Save changes" }).click();
-  await expect.poll(async () => (await testDb().collection("departments").findOne({ key }))?.categories).toEqual([]);
+  await expect.poll(async () => (await departmentDoc(key))?.categories).toEqual([]);
 });
 
 async function createArea(page: Page, name: string, key: string, at: LatLng) {
@@ -80,7 +80,7 @@ test("areas can be created, edited, reassigned and deleted", async ({ actor }) =
   const at = spot();
   const citizen = await actor("citizen", { at });
   const before = await fileReport(citizen, at, { title: unique("Filed before the area") });
-  expect((await issueDoc(before)).areaKey).toBeUndefined();
+  expect((await issueDoc(before)).areaKey).toBeNull();
 
   const page = await actor("admin", { at });
   const { name, key } = newArea();
@@ -105,8 +105,8 @@ test("areas can be created, edited, reassigned and deleted", async ({ actor }) =
   const saved = page.locator("section").filter({ has: page.getByRole("heading", { name: `Edit ${renamed}` }) });
   await expect(saved.locator("input[name=name]")).toHaveValue(renamed);
   await expect(saved.locator("input[name=radiusMeters]")).toHaveValue("450");
-  const stored = await testDb().collection("areas").findOne({ key });
-  expect(stored!.center.coordinates).toEqual([at.lng, at.lat]); // untouched map keeps the centre
+  const stored = await areaDoc(key);
+  expect([stored.lng, stored.lat]).toEqual([at.lng, at.lat]); // untouched map keeps the centre
 
   // Deleting needs the tick box.
   await saved.getByRole("button", { name: "Delete area" }).click();
@@ -114,8 +114,8 @@ test("areas can be created, edited, reassigned and deleted", async ({ actor }) =
   await saved.getByRole("checkbox").check();
   await saved.getByRole("button", { name: "Delete area" }).click();
   await expect(page.getByRole("row", { name: new RegExp(renamed) })).toHaveCount(0);
-  await expect.poll(async () => (await issueDoc(before)).areaKey).toBeUndefined();
-  expect((await issueDoc(after)).areaKey).toBeUndefined();
+  await expect.poll(async () => (await issueDoc(before)).areaKey).toBeNull();
+  expect((await issueDoc(after)).areaKey).toBeNull();
 });
 
 test("creating an area says that it was created", async ({ actor }) => {

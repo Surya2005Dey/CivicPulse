@@ -1,3 +1,4 @@
+import { issues } from "../src/lib/schema";
 import { testDb } from "./db";
 import { ACCOUNTS, expect, test, type Who } from "./fixtures";
 import { visit } from "./helpers";
@@ -32,8 +33,8 @@ for (const [who, urls] of Object.entries(FORBIDDEN) as [Who, string[]][]) {
 }
 
 test("signed-out visitors are sent to sign in", async ({ page }) => {
-  const issue = await testDb().collection("issues").findOne();
-  for (const url of [...CITIZEN, ...STAFF, ...WORKER, ...ADMIN, "/notifications", `/issues/${issue!._id}`]) {
+  const [issue] = await testDb().select().from(issues).limit(1);
+  for (const url of [...CITIZEN, ...STAFF, ...WORKER, ...ADMIN, "/notifications", `/issues/${issue.id}`]) {
     await page.goto(url);
     await expect(page, url).toHaveURL(/\/login$/);
   }

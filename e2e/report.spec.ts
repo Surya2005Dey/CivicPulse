@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { type Page } from "@playwright/test";
+import { eq } from "drizzle-orm";
+import { issues, user } from "../src/lib/schema";
 import { testDb } from "./db";
 import { ACCOUNTS, expect, spot, test, unique } from "./fixtures";
 import {
@@ -83,7 +85,7 @@ test("after signing up at submit, the duplicate check shows before anything is s
   await expect(page.getByRole("link", { name: earlier })).toBeVisible();
   await expect(page.getByRole("banner")).toContainText("Late Signer · citizen");
   await typedValuesSurvived(page, title);
-  expect(await testDb().collection("issues").countDocuments({ title })).toBe(0);
+  expect(await testDb().$count(issues, eq(issues.title, title))).toBe(0);
 
   await reportButton(page).click();
   await page.waitForURL(ISSUE_URL);
@@ -149,7 +151,7 @@ test("files that are too big or not media are refused and typed text is kept", a
   await expect(alertIn(page)).toHaveText("Only JPG, PNG, WebP, MP4 and WebM files are allowed.");
   await expect(page.locator("input[name=title]")).toHaveValue(title);
   expect(await filesChosen(page)).toBe(1);
-  expect(await testDb().collection("issues").countDocuments({ title })).toBe(0);
+  expect(await testDb().$count(issues, eq(issues.title, title))).toBe(0);
 });
 
 test("server-side validation errors are shown and keep what was typed", async ({ actor }) => {
@@ -207,7 +209,7 @@ test("double-clicking submit files one issue", async ({ actor }) => {
   await expect(page.getByText("Checking for the same problem nearby")).toHaveCount(0);
   await reportButton(page).dblclick();
   await page.waitForURL(ISSUE_URL);
-  await expect.poll(() => testDb().collection("issues").countDocuments({ title })).toBe(1);
+  await expect.poll(() => testDb().$count(issues, eq(issues.title, title))).toBe(1);
 });
 
 test("a signed-in citizen keeps the photo when the session has ended", async ({ actor }) => {
@@ -251,17 +253,16 @@ test("the eleventh report in an hour is refused with a message", async ({ actor 
   const at = spot();
   const page = await actor(null, { at });
   const { email } = await signUp(page, "Busy Reporter");
-  const user = await testDb().collection("user").findOne({ email });
-  const sample = (await testDb().collection("issues").findOne())!;
-  const reporterId = String(user!._id);
-  const { _id, ...fields } = sample;
-  void _id;
-  await testDb().collection("issues").insertMany(
-    Array.from({ length: 10 }, () => ({
-      ...fields, title: "Filler for the hourly limit", status: "rejected",
-      reporterId, supporterIds: [reporterId], createdAt: new Date(),
-    })),
-  );
+  const [reporter] = await testDb().select().from(user).where(eq(user.email, email));
+  const [sample] = await testDb().select().from(issues).limit(1);
+  await testDb()
+    .insert(issues)
+    .values(
+      Array.from({ length: 10 }, () => ({
+        ...sample, id: undefined, title: "Filler for the hourly limit", status: "rejected" as const,
+        reporterId: reporter.id, createdAt: new Date(),
+      })),
+    );
   try {
     await visit(page, "/citizen/report");
     const title = unique("One too many");
@@ -272,6 +273,6 @@ test("the eleventh report in an hour is refused with a message", async ({ actor 
     await expect(alertIn(page)).toHaveText("You have filed many reports in the last hour. Please try again later.");
     await expect(page.locator("input[name=title]")).toHaveValue(title);
   } finally {
-    await testDb().collection("issues").deleteMany({ title: "Filler for the hourly limit" });
+    await testDb().delete(issues).where(eq(issues.title, "Filler for the hourly limit"));
   }
 });

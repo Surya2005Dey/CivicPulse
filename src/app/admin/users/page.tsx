@@ -1,9 +1,10 @@
+import { asc } from "drizzle-orm";
 import type { Metadata } from "next";
 import { updateUserRoleAction } from "@/app/actions/admin";
 import { ActionForm, SubmitButton } from "@/components/ActionForm";
 import { ROLES, type Role } from "@/lib/constants";
-import { connectDb } from "@/lib/db";
-import { Department } from "@/lib/models";
+import { db } from "@/lib/db";
+import { departments as departmentTable } from "@/lib/schema";
 import { requireUser } from "@/lib/session";
 import { listUsers } from "@/lib/users";
 
@@ -20,14 +21,13 @@ export default async function UsersPage({ searchParams }: { searchParams: Promis
   const raw = (await searchParams).q;
   const search = typeof raw === "string" ? raw.trim().slice(0, 100) : "";
   const admin = await requireUser(["admin"]);
-  await connectDb();
   // Staff are always listed. Citizens can be many, so they are searched for.
   const [officers, workers, admins, citizens, departments] = await Promise.all([
     listUsers({ role: "officer" }, { search }),
     listUsers({ role: "worker" }, { search }),
     listUsers({ role: "admin" }, { search }),
     listUsers({ role: "citizen" }, { search, limit: 50 }),
-    Department.find().sort({ name: 1 }).lean(),
+    db.select().from(departmentTable).orderBy(asc(departmentTable.name)),
   ]);
   const users = [...admins, ...officers, ...workers, ...citizens];
   const departmentName = new Map(departments.map((d) => [d.key, d.name]));

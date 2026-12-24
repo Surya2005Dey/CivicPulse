@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import { and, eq, gte } from "drizzle-orm";
 import { MAX_IMAGE_BYTES, MAX_UPLOADS_PER_DAY, MAX_VIDEO_BYTES } from "./constants";
-import { connectDb } from "./db";
-import { Media } from "./models";
+import { db } from "./db";
 import { ServiceError } from "./errors";
 import { withinLimit } from "./limits";
+import { media } from "./schema";
 
 /** Looks at the first bytes, because the browser-supplied type can be faked. */
 export function detectType(bytes: Buffer): string | null {
@@ -105,7 +106,6 @@ async function uploadToCloudinary(
 export async function saveMedia(file: File, ownerId: string): Promise<string> {
   if (file.size === 0) throw new ServiceError("Choose a photo or video first.");
   if (file.size > MAX_VIDEO_BYTES) throw new ServiceError("The file is too large (4 MB at most).");
-  await connectDb();
   let bytes: Buffer = Buffer.from(await file.arrayBuffer());
   const contentType = detectType(bytes);
   if (!contentType) throw new ServiceError("Only JPG, PNG, WebP, MP4 and WebM files are allowed.");
@@ -121,13 +121,13 @@ export async function saveMedia(file: File, ownerId: string): Promise<string> {
   return withinLimit(
     `upload:${ownerId}`,
     MAX_UPLOADS_PER_DAY,
-    () => Media.countDocuments({ ownerId, createdAt: { $gte: new Date(Date.now() - 86400_000) } }),
+    () => db.$count(media, and(eq(media.ownerId, ownerId), gte(media.createdAt, new Date(Date.now() - 86400_000)))),
     "You have reached today's upload limit.",
     async () => {
       const config = cloudinaryConfig();
       const stored = config ? { url: await uploadToCloudinary(config, bytes, contentType) } : { data: bytes };
-      const doc = await Media.create({ ownerId, contentType, size: bytes.length, ...stored });
-      return String(doc._id);
+      const [row] = await db.insert(media).values({ ownerId, contentType, size: bytes.length, ...stored }).returning({ id: media.id });
+      return row.id;
     },
   );
 }

@@ -1,11 +1,12 @@
+import { and, count, inArray } from "drizzle-orm";
 import Link from "next/link";
 import { assignIssueAction, markDuplicateAction, rejectIssueAction, verifyIssueAction } from "@/app/actions/issues";
 import { ActionForm, SubmitButton } from "@/components/ActionForm";
 import { DUPLICATE_RADIUS_METERS, STATUS_LABELS, type Status } from "@/lib/constants";
-import { connectDb } from "@/lib/db";
+import { db } from "@/lib/db";
 import { distanceMeters } from "@/lib/geo";
-import { Issue } from "@/lib/models";
 import type { IssueDetail } from "@/lib/queries";
+import { issues } from "@/lib/schema";
 import { findSimilar } from "@/lib/service";
 import { listUsers, type AppUser } from "@/lib/users";
 import { canTransition } from "@/lib/workflow";
@@ -18,12 +19,12 @@ async function assignableWorkers(issue: IssueDetail) {
   const workers = (await listUsers({ role: "worker" })).filter(
     (w) => !w.departmentKey || !issue.departmentKey || w.departmentKey === issue.departmentKey,
   );
-  await connectDb();
-  const rows = await Issue.aggregate<{ _id: string; count: number }>([
-    { $match: { assigneeId: { $in: workers.map((w) => w.id) }, status: { $in: WORKER_OPEN } } },
-    { $group: { _id: "$assigneeId", count: { $sum: 1 } } },
-  ]);
-  const open = new Map(rows.map((row) => [row._id, row.count]));
+  const rows = await db
+    .select({ assigneeId: issues.assigneeId, count: count() })
+    .from(issues)
+    .where(and(inArray(issues.assigneeId, workers.map((w) => w.id)), inArray(issues.status, WORKER_OPEN)))
+    .groupBy(issues.assigneeId);
+  const open = new Map(rows.map((row) => [row.assigneeId, row.count]));
   return workers.map((w) => ({ id: w.id, name: w.name, openTasks: open.get(w.id) ?? 0 }));
 }
 

@@ -1,7 +1,7 @@
 import { after } from "next/server";
-import { connectDb } from "./db";
+import { db } from "./db";
 import { emailConfigured, sendEmail } from "./email";
-import { Notification } from "./models";
+import { notifications } from "./schema";
 import { getUserById } from "./users";
 
 /** Creates an in-app notification for each user. Never throws: a failed notice must not undo the change. */
@@ -9,8 +9,7 @@ export async function notify(userIds: (string | undefined | null)[], issueId: st
   const ids = [...new Set(userIds.filter((id): id is string => Boolean(id)))];
   if (ids.length === 0) return;
   try {
-    await connectDb();
-    await Notification.insertMany(ids.map((userId) => ({ userId, issueId, message })));
+    await db.insert(notifications).values(ids.map((userId) => ({ userId, issueId, message })));
   } catch (error) {
     console.error("notify failed", error);
   }

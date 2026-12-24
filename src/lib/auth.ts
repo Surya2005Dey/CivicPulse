@@ -1,13 +1,14 @@
 import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
-import { mongodbAdapter } from "better-auth/adapters/mongodb";
+import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { nextCookies } from "better-auth/next-js";
 import { MAX_NAME_LENGTH } from "./constants";
-import { getAuthDb } from "./db";
+import { db } from "./db";
 import { emailConfigured, sendEmail } from "./email";
+import { account, session, user, verification } from "./schema";
 
 function cleanName(value: unknown) {
-  const name = typeof value === "string" ? value.trim() : "";
+  const name = typeof value === "string" ? value.replaceAll("\0", "").trim() : "";
   if (!name || name.length > MAX_NAME_LENGTH) {
     throw new APIError("BAD_REQUEST", { message: `Enter a name of 1 to ${MAX_NAME_LENGTH} characters.` });
   }
@@ -15,7 +16,7 @@ function cleanName(value: unknown) {
 }
 
 export const auth = betterAuth({
-  database: mongodbAdapter(getAuthDb()),
+  database: drizzleAdapter(db, { provider: "pg", schema: { user, session, account, verification }, transaction: true }),
   emailAndPassword: { enabled: true, minPasswordLength: 8 },
   // Signing in works without it, but notification emails only go to verified addresses.
   ...(emailConfigured() && {

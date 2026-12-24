@@ -1,25 +1,23 @@
-// Runs against a real local MongoDB, in its own database that is dropped afterwards.
-import mongoose from "mongoose";
+// Runs against a real Postgres database that is emptied first.
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppUser } from "@/lib/users";
 
-const mocks = vi.hoisted(() => {
-  process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/civicpulse_test_areas";
-  return { requireUser: vi.fn(async () => ({ id: "admin", role: "admin" })) };
-});
+const mocks = vi.hoisted(() => ({ requireUser: vi.fn(async () => ({ id: "admin", role: "admin" })) }));
 
 // The admin actions need a signed-in admin and Next's cache, which do not exist outside a request.
 vi.mock("@/lib/session", () => ({ requireUser: mocks.requireUser }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 
-const { connectDb } = await import("@/lib/db");
-const { Area, Issue } = await import("@/lib/models");
+const { db } = await import("@/lib/db");
+const { areas: areaTable, issues, user } = await import("@/lib/schema");
+const { closeDatabase, resetDatabase } = await import("./database");
 const { listAreas } = await import("@/lib/queries");
 const { createIssue, pickArea } = await import("@/lib/service");
 const { getAnalytics, getScorecard } = await import("@/lib/analytics");
 const actions = await import("@/app/actions/admin");
 
-const citizen: AppUser = { id: String(new mongoose.Types.ObjectId()), name: "Asha", email: "a@x.test", role: "citizen" };
+const citizen: AppUser = { id: "asha", name: "Asha", email: "a@x.test", role: "citizen" };
 
 function form(fields: Record<string, string>) {
   const data = new FormData();
@@ -36,24 +34,21 @@ const report = (lat: number) =>
     title: "Secret title", description: "Secret description", category: "other",
     priority: "medium", lat, lng: 88.36,
   });
-const areaOf = async (id: string) => (await Issue.findById(id))!.areaKey ?? undefined;
-const areaId = async (key: string) => String((await Area.findOne({ key }))!._id);
+const issueRow = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0];
+const areaOf = async (id: string) => (await issueRow(id)).areaKey ?? undefined;
+const areaId = async (key: string) => (await db.select().from(areaTable).where(eq(areaTable.key, key)))[0].id;
 
 beforeAll(async () => {
-  await connectDb();
-  await mongoose.connection.db!.dropDatabase();
-  await Issue.syncIndexes();
+  await resetDatabase();
+  await db.insert(user).values(citizen);
 });
 
 beforeEach(async () => {
-  await Issue.deleteMany({});
-  await Area.deleteMany({});
+  await db.delete(issues);
+  await db.delete(areaTable);
 });
 
-afterAll(async () => {
-  await mongoose.connection.db!.dropDatabase();
-  await mongoose.disconnect();
-});
+afterAll(closeDatabase);
 
 describe("placing issues", () => {
   it("picks the containing circle, the nearest centre if several, otherwise none", async () => {
@@ -76,10 +71,10 @@ describe("placing issues", () => {
     const id = await report(22.5701);
     await addArea(north);
     expect(await areaOf(id)).toBeUndefined();
-    const before = (await Issue.findById(id))!.updatedAt;
+    const before = (await issueRow(id)).updatedAt;
     expect(await actions.reassignAreasAction()).toEqual({ ok: true });
     expect(await areaOf(id)).toBe("north");
-    expect((await Issue.findById(id))!.updatedAt).toEqual(before);
+    expect((await issueRow(id)).updatedAt).toEqual(before);
 
     const move = { areaId: await areaId("north"), name: "North ward", radiusMeters: "300", lat: "22.6", lng: "88.36" };
     await actions.updateAreaAction({}, form(move));
@@ -108,7 +103,7 @@ describe("admin actions", () => {
     expect(await addArea(north)).toEqual({ ok: true });
     expect((await addArea(north)).error).toContain("already uses this key");
     expect((await actions.updateAreaAction({}, form({ ...north, areaId: "nope" }))).error).toContain("Area not found");
-    expect(await Area.countDocuments()).toBe(1);
+    expect(await db.$count(areaTable)).toBe(1);
   });
 
   it("edits an area, keeping the centre when the map is untouched", async () => {
@@ -148,7 +143,8 @@ describe("figures by area", () => {
     await report(22.5701);
     await report(22.5702);
     await report(22.6);
-    await Issue.updateOne({ areaKey: "north" }, { $set: { departmentKey: "roads" } });
+    const [inNorth] = await db.select().from(issues).where(eq(issues.areaKey, "north")).limit(1);
+    await db.update(issues).set({ departmentKey: "roads" }).where(eq(issues.id, inNorth.id));
 
     const all = await getAnalytics();
     expect(all.areas.map((a) => [a.name, a.open])).toEqual([["North ward", 2], ["South ward", 0], ["No area", 1]]);
@@ -158,6 +154,6 @@ describe("figures by area", () => {
     const card = await getScorecard();
     expect(card.areas.map((a) => [a.name, a.total])).toEqual([["North ward", 2], ["South ward", 0], ["No area", 1]]);
     expect(card.areas.every((a) => !("key" in a))).toBe(true);
-    expect(JSON.stringify(card)).not.toMatch(/secret|22\.5|88\.3|[a-f0-9]{24}/i);
+    expect(JSON.stringify(card)).not.toMatch(/secret|22\.5|88\.3|[a-f0-9]{8}-[a-f0-9]{4}/i);
   });
 });
