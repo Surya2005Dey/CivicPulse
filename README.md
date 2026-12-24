@@ -2,6 +2,8 @@
 
 **Report it. Fix it. Prove it.** A civic issue platform where a complaint is not resolved when an officer says so. It is resolved when the people affected confirm it.
 
+**Live site:** https://civicpulse-delta-seven.vercel.app
+
 ## Run it on your computer
 
 You need Node.js 24 and a Postgres database. This project uses [Neon](https://neon.com).
@@ -112,7 +114,7 @@ npm run e2e
 
 ## Put it online (Vercel and Neon)
 
-1. Push this folder to GitHub and import it in Vercel.
+1. Push this folder to GitHub and import it in Vercel. (The live site above was deployed from this folder with `npx vercel deploy --prod`, so a push does not update it.)
 2. In Vercel, add `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL` (your site's address) and `CRON_SECRET`.
 3. Use a database without demo accounts: a new Neon branch or database, set up with `npm run db:migrate`.
 4. Deploy. Create your own account on the site, then make it the admin in Neon's SQL editor: `update "user" set role = 'admin' where email = 'you@example.com';`
