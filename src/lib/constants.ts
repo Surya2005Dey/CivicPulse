@@ -86,5 +86,7 @@ export const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 // Vercel rejects request bodies above about 4.5 MB, so videos stay below that.
 export const MAX_VIDEO_BYTES = 4 * 1024 * 1024;
 export const MAX_UPLOADS_PER_DAY = 30;
+// Files kept in the database, all users together. A free database holds about 500 MB.
+export const MAX_STORED_MEDIA_BYTES = 300 * 1024 * 1024;
 export const MAX_COMMENTS_PER_HOUR = 20;
 export const MAX_NAME_LENGTH = 60;

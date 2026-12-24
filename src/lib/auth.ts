@@ -28,12 +28,20 @@ export const auth = betterAuth({
       },
     },
   }),
-  // Sign-up and update-user accept any JSON, so the name is checked before it is stored.
+  // Sign-up and update-user accept any JSON, so free text is checked before it is stored.
+  // The app shows no profile pictures, so "image" is never kept.
   databaseHooks: {
     user: {
-      create: { before: async (user) => ({ data: { ...user, name: cleanName(user.name) } }) },
+      create: {
+        before: async (user) => {
+          if (user.email.length > 254) throw new APIError("BAD_REQUEST", { message: "That email address is too long." });
+          return { data: { ...user, name: cleanName(user.name), image: null } };
+        },
+      },
       update: {
-        before: async (user) => (user.name === undefined ? undefined : { data: { ...user, name: cleanName(user.name) } }),
+        before: async (user) => ({
+          data: { ...user, ...(user.name !== undefined && { name: cleanName(user.name) }), ...(user.image !== undefined && { image: null }) },
+        }),
       },
     },
   },

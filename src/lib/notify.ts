@@ -4,6 +4,15 @@ import { emailConfigured, sendEmail } from "./email";
 import { notifications } from "./schema";
 import { getUserById } from "./users";
 
+/** For steps after a change is saved: a failure is logged, not reported as if the change failed. */
+export async function bestEffort(step: () => Promise<unknown>) {
+  try {
+    await step();
+  } catch (error) {
+    console.error("follow-up after saving failed", error);
+  }
+}
+
 /** Creates an in-app notification for each user. Never throws: a failed notice must not undo the change. */
 export async function notify(userIds: (string | undefined | null)[], issueId: string, message: string) {
   const ids = [...new Set(userIds.filter((id): id is string => Boolean(id)))];

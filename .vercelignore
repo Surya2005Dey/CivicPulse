@@ -1,0 +1,9 @@
+# The Vercel CLI does not read .gitignore, so local-only files are listed here.
+# Keep tests/ and e2e/ themselves: the build type-checks them.
+.claude
+.env*
+!.env.example
+e2e/.auth
+test-results
+playwright-report
+*.tsbuildinfo

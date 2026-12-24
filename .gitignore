@@ -48,3 +48,7 @@ next-env.d.ts
 /test-results/
 /playwright-report/
 /e2e/.auth/
+
+.vercel
+.env*
+!.env.example

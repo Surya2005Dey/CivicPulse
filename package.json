@@ -2,6 +2,9 @@
   "name": "civicpulse",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev": "next dev -p 3100",
     "build": "next build",
@@ -15,6 +18,7 @@
     "db:migrate": "tsx scripts/migrate.ts"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.8",
     "better-auth": "^1.7.32",
     "drizzle-orm": "^0.45.4",
     "leaflet": "^1.9.4",

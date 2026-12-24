@@ -5,7 +5,7 @@ import path from "node:path";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { renderToString } from "react-dom/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Role } from "@/lib/constants";
+import { MAX_STORED_MEDIA_BYTES, type Role } from "@/lib/constants";
 import type { AppUser } from "@/lib/users";
 
 const request = vi.hoisted(() => {
@@ -36,7 +36,7 @@ vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
 
 const { db, pool } = await import("@/lib/db");
 const { auth } = await import("@/lib/auth");
-const { areas, comments, departments, issueHistory, issues, media, notifications, reports, user } = await import("@/lib/schema");
+const { areas, comments, departments, issueHistory, issues, issueSupporters, media, notifications, reports, user } = await import("@/lib/schema");
 const { closeDatabase, resetDatabase } = await import("./database");
 const { getUserById, updateUserRole } = await import("@/lib/users");
 const service = await import("@/lib/service");
@@ -841,5 +841,86 @@ describe("known defects", () => {
   // Finite but impossible coordinates must not reach the database search.
   it("answers out-of-range coordinates from the similar-issue search with nothing", async () => {
     await expect(as("citizen", () => issueActions.findSimilarAction(1000, 1000, "pothole"))).resolves.toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Found in the review before going public
+
+describe("before going public", () => {
+  beforeEach(seed);
+
+  const issueRow = async (id: string) => (await db.select().from(issues).where(eq(issues.id, id)))[0];
+  const supporterIds = async (id: string) =>
+    (await db.select().from(issueSupporters).where(eq(issueSupporters.issueId, id))).map((row) => row.userId).sort();
+  const succeeded = (results: PromiseSettledResult<unknown>[]) => results.filter((r) => r.status === "fulfilled").length;
+
+  it("stops uploads before the database is full, and still takes reports without a photo", async () => {
+    const { saveMedia } = await import("@/lib/media");
+    await db.insert(media).values({ ownerId: people.roadsWorker.id, contentType: "video/mp4", size: MAX_STORED_MEDIA_BYTES });
+    await expect(saveMedia(photo(), people.citizen.id)).rejects.toThrow("Photo storage is full");
+    await expect(newIssue(22.7)).resolves.toBeTruthy();
+  });
+
+  it("never stores the profile picture text, at sign-up or later", async () => {
+    const { response, cookie } = await signUp("picture@x.test", { image: "x".repeat(10_000) });
+    expect(response.status).toBe(200);
+    expect((await userByEmail("picture@x.test"))!.image).toBeNull();
+    await authRequest("/update-user", { image: "y".repeat(10_000) }, { cookie });
+    expect((await userByEmail("picture@x.test"))!.image).toBeNull();
+    await db.delete(user).where(eq(user.email, "picture@x.test"));
+  });
+
+  it("refuses an endless email address", async () => {
+    const email = `${"a".repeat(60)}@${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.${"e".repeat(60)}.test`;
+    const { response } = await signUp(email);
+    expect(response.status).toBe(400);
+    expect(await userByEmail(email)).toBeNull();
+  });
+
+  it("does not count invisible characters towards a minimum length", async () => {
+    expect(service.reportSchema.safeParse({ ...REPORT, title: "\0\0\0\0\0" }).success).toBe(false);
+    await expect(service.rejectIssue(people.roadsOfficer, ids.submitted, "\0\0")).rejects.toThrow("Give a reason");
+    await expect(service.addComment(people.citizen, ids.submitted, "\0")).rejects.toThrow("Write a comment");
+  });
+
+  it("lets only one of two reassignments made together go through", async () => {
+    await updateUserRole(people.neighbour.id, "worker", "roads");
+    const results = await Promise.allSettled([
+      service.assignIssue(people.roadsOfficer, ids.assigned, people.roadsWorker2.id),
+      service.assignIssue(people.admin, ids.assigned, people.neighbour.id),
+    ]);
+    expect(succeeded(results)).toBe(1);
+  });
+
+  it("cannot close both issues by merging them into each other at once", async () => {
+    const results = await Promise.allSettled([
+      service.markDuplicate(people.roadsOfficer, ids.submitted, ids.twin),
+      service.markDuplicate(people.admin, ids.twin, ids.submitted),
+    ]);
+    expect(succeeded(results)).toBe(1);
+    const states = [(await issueRow(ids.submitted)).status, (await issueRow(ids.twin)).status].sort();
+    expect(states).toEqual(["duplicate", "submitted"]);
+  });
+
+  it("gives a vote to everyone who joined while the fix was being sent", async () => {
+    const [after] = await db
+      .insert(media)
+      .values({ ownerId: people.roadsWorker.id, contentType: "image/jpeg", size: JPEG.length, data: Buffer.from(JPEG) })
+      .returning();
+    await Promise.allSettled([
+      service.markFixed(people.roadsWorker, ids.inProgress, { mediaId: after.id }),
+      service.supportIssue(people.neighbour, ids.inProgress),
+    ]);
+    expect([...(await issueRow(ids.inProgress)).voterIds].sort()).toEqual(await supporterIds(ids.inProgress));
+  });
+
+  it("never lets the scheduled close override an answer that was accepted", async () => {
+    const [answer] = await Promise.allSettled([
+      service.voteOnFix(people.citizen, ids.fixed, "not_fixed"),
+      service.settleExpiredFix(ids.fixed),
+    ]);
+    const { status } = await issueRow(ids.fixed);
+    expect(status).toBe(answer.status === "fulfilled" ? "reopened" : "closed_unconfirmed");
   });
 });

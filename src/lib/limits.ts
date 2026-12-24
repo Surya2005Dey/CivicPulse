@@ -26,6 +26,11 @@ export async function withinLimit<T>(
     if ((await countSaved()) + slot.pending > max) throw new ServiceError(message);
     return await work();
   } finally {
-    await db.update(limitSlots).set({ pending: sql`${limitSlots.pending} - 1` }).where(eq(limitSlots.key, key));
+    // The work is already saved: a failure here must not report it as failed. Stale slots expire.
+    await db
+      .update(limitSlots)
+      .set({ pending: sql`${limitSlots.pending} - 1` })
+      .where(eq(limitSlots.key, key))
+      .catch((error) => console.error("limit slot not released", error));
   }
 }

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, eq, gte } from "drizzle-orm";
-import { MAX_IMAGE_BYTES, MAX_UPLOADS_PER_DAY, MAX_VIDEO_BYTES } from "./constants";
+import { and, eq, gte, isNull, sum } from "drizzle-orm";
+import { MAX_IMAGE_BYTES, MAX_STORED_MEDIA_BYTES, MAX_UPLOADS_PER_DAY, MAX_VIDEO_BYTES } from "./constants";
 import { db } from "./db";
 import { ServiceError } from "./errors";
 import { withinLimit } from "./limits";
@@ -103,6 +103,14 @@ async function uploadToCloudinary(
   throw new ServiceError("The file could not be stored. Please try again.");
 }
 
+/** A full database would stop sign-ins too, so uploads stop well before that. */
+async function assertRoomFor(bytes: number) {
+  const [{ total }] = await db.select({ total: sum(media.size) }).from(media).where(isNull(media.url));
+  if (Number(total ?? 0) + bytes > MAX_STORED_MEDIA_BYTES) {
+    throw new ServiceError("Photo storage is full. Please tell the administrator.");
+  }
+}
+
 export async function saveMedia(file: File, ownerId: string): Promise<string> {
   if (file.size === 0) throw new ServiceError("Choose a photo or video first.");
   if (file.size > MAX_VIDEO_BYTES) throw new ServiceError("The file is too large (4 MB at most).");
@@ -125,6 +133,7 @@ export async function saveMedia(file: File, ownerId: string): Promise<string> {
     "You have reached today's upload limit.",
     async () => {
       const config = cloudinaryConfig();
+      if (!config) await assertRoomFor(bytes.length);
       const stored = config ? { url: await uploadToCloudinary(config, bytes, contentType) } : { data: bytes };
       const [row] = await db.insert(media).values({ ownerId, contentType, size: bytes.length, ...stored }).returning({ id: media.id });
       return row.id;

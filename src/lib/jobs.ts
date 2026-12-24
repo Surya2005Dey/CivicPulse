@@ -2,7 +2,7 @@
 import { and, eq, inArray, lt, lte } from "drizzle-orm";
 import { CONFIRM_WINDOW_HOURS, OPEN_STATUSES } from "./constants";
 import { db } from "./db";
-import { notify } from "./notify";
+import { bestEffort, notify } from "./notify";
 import { issueHistory, issues } from "./schema";
 import { settleExpiredFix } from "./service";
 import { listUsers, officersFor } from "./users";
@@ -56,9 +56,11 @@ export async function runSweep(now = new Date()) {
       });
       if (!done) continue;
       escalated++;
-      const seniors = await listUsers({ role: "admin" });
-      const officers = level === 1 ? await officersFor(issue.departmentKey ?? undefined) : [];
-      await notify([...officers, ...seniors].map((u) => u.id), issue.id, `Overdue (level ${level}): ${issue.title}`);
+      await bestEffort(async () => {
+        const seniors = await listUsers({ role: "admin" });
+        const officers = level === 1 ? await officersFor(issue.departmentKey ?? undefined) : [];
+        await notify([...officers, ...seniors].map((u) => u.id), issue.id, `Overdue (level ${level}): ${issue.title}`);
+      });
     }
   }
 

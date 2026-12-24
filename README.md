@@ -102,7 +102,7 @@ Rules, services and permissions, on a real Postgres that starts by itself from `
 npm test
 ```
 
-Every role's screens in a real browser (Microsoft Edge; set `E2E_CHANNEL=chrome` to use Chrome). This builds the app, serves it on port 3200 with its own throwaway database, and takes about five minutes. To run it against a hosted database instead (such as a Neon branch), set `E2E_DATABASE_URL` to a database named `civicpulse_e2e`, which gets emptied:
+Every role's screens in a real browser (Microsoft Edge; set `E2E_CHANNEL=chrome` to use Chrome). This builds the app, serves it on port 3200 (set `E2E_PORT` to change it) with its own throwaway database, and takes about five minutes. To run it against a hosted database instead (such as a Neon branch), set `E2E_DATABASE_URL` to a database named `civicpulse_e2e`, which gets emptied:
 
 ```powershell
 npm run e2e
@@ -141,7 +141,7 @@ These two have been written against the providers' documentation but **never run
 - Photos are converted to JPEG and stripped of location data. MP4 location data is blanked. WebM files are stored as they are.
 - With Cloudinary on, anyone holding a file's link can view it.
 - Videos are limited to 4 MB.
-- Storing files in the database fills a free plan quickly. Use Cloudinary for real use.
+- Storing files in the database fills a free plan quickly, so uploads stop at 300 MB for all users together. Use Cloudinary for real use.
 - Accounts do not have to verify their email, so one person can make several.
 - The map uses OpenStreetMap's free tiles, which are meant for light use.
 

@@ -1,7 +1,8 @@
 import { localUrl } from "../tests/local-postgres";
 
 // The test run has its own port and database, so it never touches the developer's data.
-export const E2E_PORT = 3200;
+// Set E2E_PORT if another program already uses 3200.
+export const E2E_PORT = Number(process.env.E2E_PORT) || 3200;
 export const BASE_URL = `http://localhost:${E2E_PORT}`;
 export const E2E_DB_NAME = "civicpulse_e2e";
 // Set E2E_DATABASE_URL to run against a hosted database of that name, such as a Neon branch.

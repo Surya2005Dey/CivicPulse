@@ -1,5 +1,5 @@
 // The only place that changes issues. Every change checks who is asking and writes history.
-import { and, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CATEGORIES,
@@ -20,7 +20,7 @@ import { db, type Transaction } from "./db";
 import { ServiceError } from "./errors";
 import { distanceMeters } from "./geo";
 import { withinLimit } from "./limits";
-import { notify } from "./notify";
+import { bestEffort, notify } from "./notify";
 import { issuesNear, listAreas, toSummary, type AreaSummary, type IssueSummary } from "./queries";
 import { comments, departments, issueHistory, issues, issueSupporters, issueVotes, media, reports } from "./schema";
 import { getUserById, listUsers, officersFor, type AppUser } from "./users";
@@ -29,14 +29,17 @@ import { RULES, canTransition, decideVotes, dueDate, type Action } from "./workf
 export const coordinate = (min: number, max: number) =>
   z.string().trim().min(1, "Set the location first.").pipe(z.coerce.number<string>().min(min).max(max));
 
+const withoutNul = (value: string) => value.replaceAll("\0", "");
+const typed = () => z.string().overwrite(withoutNul).trim();
+
 export const reportSchema = z.object({
-  title: z.string().trim().min(5, "Title needs at least 5 characters.").max(120),
-  description: z.string().trim().min(10, "Description needs at least 10 characters.").max(2000),
+  title: typed().min(5, "Title needs at least 5 characters.").max(120),
+  description: typed().min(10, "Description needs at least 10 characters.").max(2000),
   category: z.enum(CATEGORIES),
   priority: z.enum(PRIORITIES),
   lat: coordinate(-90, 90),
   lng: coordinate(-180, 180),
-  address: z.string().trim().max(200).optional(),
+  address: typed().max(200).optional(),
 });
 export type ReportInput = z.infer<typeof reportSchema>;
 
@@ -181,10 +184,12 @@ async function saveIssue(user: AppUser, input: ReportInput, mediaId?: string): P
     return issue.id;
   });
 
-  const officers = await officersFor(department.key);
-  // Without a department, only city-wide officers would hear of it, so tell the admins too.
-  const admins = department.key ? [] : await listUsers({ role: "admin" });
-  await notify([...officers, ...admins].map((u) => u.id), id, `New report: ${input.title}`);
+  await bestEffort(async () => {
+    const officers = await officersFor(department.key);
+    // Without a department, only city-wide officers would hear of it, so tell the admins too.
+    const admins = department.key ? [] : await listUsers({ role: "admin" });
+    await notify([...officers, ...admins].map((u) => u.id), id, `New report: ${input.title}`);
+  });
   return id;
 }
 
@@ -192,6 +197,16 @@ async function saveIssue(user: AppUser, input: ReportInput, mediaId?: string): P
 async function lockStatus(tx: Transaction, issueId: string) {
   const [row] = await tx.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).for("update");
   return row?.status;
+}
+
+/** Read inside a transaction that holds the issue's row, so nobody can join meanwhile. */
+async function supportersOf(tx: Transaction, issueId: string) {
+  const rows = await tx
+    .select({ userId: issueSupporters.userId })
+    .from(issueSupporters)
+    .where(eq(issueSupporters.issueId, issueId))
+    .orderBy(asc(issueSupporters.createdAt));
+  return rows.map((row) => row.userId);
 }
 
 /** "I have this problem too": adds to an existing issue instead of creating a new one. */
@@ -235,8 +250,10 @@ async function move(
     set?: Partial<typeof issues.$inferInsert>;
     countReopen?: boolean;
     note?: string;
-    /** Only if this person is still the assignee. */
-    assigneeId?: string;
+    /** Only if this person is still the assignee (null: if there is still none). */
+    assigneeId?: string | null;
+    /** Locks and checks that must come before the change. */
+    first?: (tx: Transaction) => Promise<unknown>;
     /** Further changes that must happen together with the transition. */
     also?: (tx: Transaction) => Promise<unknown>;
   } = {},
@@ -249,6 +266,7 @@ async function move(
   const to = RULES[action].to;
   const actorName = actor === "system" ? "System" : actor.role === "citizen" ? "Citizen" : actor.name;
   await db.transaction(async (tx) => {
+    await options.first?.(tx);
     const changed = await tx
       .update(issues)
       .set({ ...options.set, status: to, ...(options.countReopen && { reopenCount: sql`${issues.reopenCount} + 1` }) })
@@ -256,7 +274,11 @@ async function move(
         and(
           eq(issues.id, issue.id),
           eq(issues.status, from),
-          options.assigneeId ? eq(issues.assigneeId, options.assigneeId) : undefined,
+          options.assigneeId === undefined
+            ? undefined
+            : options.assigneeId === null
+              ? isNull(issues.assigneeId)
+              : eq(issues.assigneeId, options.assigneeId),
         ),
       )
       .returning({ id: issues.id });
@@ -284,11 +306,12 @@ export async function verifyIssue(user: AppUser, issueId: string) {
 }
 
 export async function rejectIssue(user: AppUser, issueId: string, note: string) {
-  if (!note.trim()) throw new ServiceError("Give a reason for rejecting.");
+  note = withoutNul(note).trim();
+  if (!note) throw new ServiceError("Give a reason for rejecting.");
   const issue = await loadIssue(issueId);
   assertDepartment(user, issue);
-  await move(issue, "reject", user, { note: note.trim().slice(0, 500) });
-  await notify(issue.supporterIds, issueId, `Rejected: ${issue.title}. Reason: ${note.trim().slice(0, 200)}`);
+  await move(issue, "reject", user, { note: note.slice(0, 500) });
+  await notify(issue.supporterIds, issueId, `Rejected: ${issue.title}. Reason: ${note.slice(0, 200)}`);
 }
 
 export async function assignIssue(user: AppUser, issueId: string, workerId: string) {
@@ -299,7 +322,11 @@ export async function assignIssue(user: AppUser, issueId: string, workerId: stri
   if (worker.departmentKey && issue.departmentKey && worker.departmentKey !== issue.departmentKey) {
     throw new ServiceError("That worker is in another department.");
   }
-  await move(issue, "assign", user, { set: { assigneeId: worker.id, assigneeName: worker.name }, note: `Assigned to ${worker.name}` });
+  await move(issue, "assign", user, {
+    assigneeId: issue.assigneeId,
+    set: { assigneeId: worker.id, assigneeName: worker.name },
+    note: `Assigned to ${worker.name}`,
+  });
   await notify([worker.id], issueId, `New task: ${issue.title}`);
   if (issue.assigneeId && issue.assigneeId !== worker.id) {
     await notify([issue.assigneeId], issueId, `No longer your task: ${issue.title}`);
@@ -317,19 +344,30 @@ export async function markDuplicate(user: AppUser, issueId: string, targetIssueI
   if (target.category !== issue.category || distanceMeters(issue, target) > DUPLICATE_RADIUS_METERS) {
     throw new ServiceError("Only a nearby issue of the same category can be a duplicate.");
   }
+  let supporters: string[] = [];
   await move(issue, "markDuplicate", user, {
     set: { duplicateOfId: targetIssueId },
     note: `Merged into "${target.title}"`,
+    first: async (tx) => {
+      // Both rows, always in the same order, so two opposite merges cannot both go through.
+      for (const id of [issueId, targetIssueId].sort()) {
+        const status = await lockStatus(tx, id);
+        if (id === targetIssueId && !(status && OPEN_STATUSES.includes(status))) {
+          throw new ServiceError("The target issue is not open.");
+        }
+      }
+    },
     also: async (tx) => {
+      supporters = await supportersOf(tx, issueId);
       await tx
         .insert(issueSupporters)
-        .values(issue.supporterIds.map((userId) => ({ issueId: target.id, userId })))
+        .values(supporters.map((userId) => ({ issueId: target.id, userId })))
         .onConflictDoNothing();
       await tx.update(issues).set({ updatedAt: new Date() }).where(eq(issues.id, target.id));
       await tx.update(reports).set({ issueId: targetIssueId }).where(eq(reports.issueId, issueId));
     },
   });
-  await notify(issue.supporterIds, targetIssueId, `Your report was merged with: ${target.title}`);
+  await notify(supporters, targetIssueId, `Your report was merged with: ${target.title}`);
 }
 
 function assertAssignee(user: AppUser, issue: LoadedIssue) {
@@ -356,19 +394,24 @@ export async function markFixed(
     distance = Math.round(distanceMeters(issue, { lat: input.lat!, lng: input.lng! }));
   }
   const where = distance === undefined ? "Location not shared" : `Photo sent from ${distance} m away`;
+  let supporters: string[] = [];
   await move(issue, "markFixed", user, {
     assigneeId: user.id,
-    also: (tx) => tx.delete(issueVotes).where(eq(issueVotes.issueId, issueId)),
+    also: async (tx) => {
+      await tx.delete(issueVotes).where(eq(issueVotes.issueId, issueId));
+      // Who may vote is read here, so someone who joined a moment ago is not left out.
+      supporters = await supportersOf(tx, issueId);
+      await tx.update(issues).set({ voterIds: supporters }).where(eq(issues.id, issueId));
+    },
     set: {
       fixMediaId: input.mediaId,
       fixNote: input.note?.trim().slice(0, 500),
       fixDistanceMeters: distance ?? null,
       fixedAt: new Date(),
-      voterIds: issue.supporterIds,
     },
     note: where,
   });
-  await notify(issue.supporterIds, issueId, `Marked fixed: ${issue.title}. Please confirm within ${CONFIRM_WINDOW_HOURS} hours.`);
+  await notify(supporters, issueId, `Marked fixed: ${issue.title}. Please confirm within ${CONFIRM_WINDOW_HOURS} hours.`);
 }
 
 export async function voteOnFix(user: AppUser, issueId: string, verdict: "fixed" | "not_fixed", note?: string) {
@@ -409,15 +452,18 @@ export async function voteOnFix(user: AppUser, issueId: string, verdict: "fixed"
   }
 }
 
-async function reopen(issue: LoadedIssue, note?: string) {
+async function reopen(issue: LoadedIssue, note?: string, first?: (tx: Transaction) => Promise<unknown>) {
   // The deadline and escalation stay as they were: a failed fix earns no extra time.
   await move(issue, "reopen", "system", {
+    first,
     set: { resolvedAt: null },
     countReopen: true,
     note: note?.trim().slice(0, 500) || "Citizens say it is not fixed",
   });
-  const officers = await officersFor(issue.departmentKey ?? undefined);
-  await notify([...officers.map((o) => o.id), issue.assigneeId, ...issue.supporterIds], issue.id, `Reopened: ${issue.title}`);
+  await bestEffort(async () => {
+    const officers = await officersFor(issue.departmentKey ?? undefined);
+    await notify([...officers.map((o) => o.id), issue.assigneeId, ...issue.supporterIds], issue.id, `Reopened: ${issue.title}`);
+  });
 }
 
 /** Called by the scheduled sweep once the reporter's time to answer is over. */
@@ -425,9 +471,18 @@ export async function settleExpiredFix(issueId: string) {
   const issue = await loadIssue(issueId);
   const votes = await db.select().from(issueVotes).where(eq(issueVotes.issueId, issueId));
   const decision = decideVotes(votes, issue.reporterId, true);
-  if (decision === "reopen") return reopen(issue);
+  // The reporter may be answering at this very moment: their vote must not be overridden.
+  const unchanged = async (tx: Transaction) => {
+    await lockStatus(tx, issueId);
+    const latest = await tx.select().from(issueVotes).where(eq(issueVotes.issueId, issueId));
+    if (decideVotes(latest, issue.reporterId, true) !== decision) {
+      throw new ServiceError("A vote arrived while closing. The next run will settle it.");
+    }
+  };
+  if (decision === "reopen") return reopen(issue, undefined, unchanged);
   const action = decision === "confirm" ? "confirm" : "autoClose";
   await move(issue, action, "system", {
+    first: unchanged,
     set: { resolvedAt: new Date() },
     note: decision === "confirm" ? "Confirmed by supporters" : "No answer within the time limit",
   });
@@ -436,7 +491,7 @@ export async function settleExpiredFix(issueId: string) {
 }
 
 export async function addComment(user: AppUser, issueId: string, body: string) {
-  const text = body.trim();
+  const text = withoutNul(body).trim();
   if (!text) throw new ServiceError("Write a comment first.");
   const issue = await loadIssue(issueId);
   assertDepartment(user, issue);
